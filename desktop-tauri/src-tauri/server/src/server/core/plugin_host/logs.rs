@@ -51,10 +51,17 @@ pub(super) fn receive(store: &AccountStore, level: &str, message: &str, context:
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
     if let Some(provider) = data.get("provider").and_then(Value::as_str) {
-        data.insert(
-            "providerLabel".to_string(),
-            json!(crate::server::core::providers::label_of(provider)),
-        );
+        // ⚠️ 这里**只能**用只读缓存的 `label_of_cached`，不能调 `label_of`：
+        // 本函数跑在插件 stdout 的读取泵里，而 `label_of` 对插件提供商要读盘并
+        // 抢插件宿主的 `lifecycle` 锁。那把锁一旦被某个跨 `.await` 的 RPC 持有，
+        // 泵线程就永久阻塞 → stdout 管道没人消费 → 插件写日志阻塞 → 该 RPC
+        // 永不返回 → 锁永不释放，整进程死锁（实测：45 线程全 park、CPU 归零、
+        // `/health` 超时、看门狗每小时重启一次）。
+        //
+        // 展示名只是美化字段：缓存未命中就退回原始 id，绝不为了它冒死锁风险。
+        let label = crate::server::core::providers::label_of_cached(provider)
+            .unwrap_or_else(|| provider.to_string());
+        data.insert("providerLabel".to_string(), json!(label));
     }
     if let Some(account) = data.get("account").and_then(Value::as_str) {
         if let Some(item) = store.route_account(account).filter(|item| {

@@ -451,7 +451,40 @@ pub fn executable_provider_ids() -> Vec<String> {
 /// 这是「id → 给人看的名字」的**唯一入口** —— 别处不要再写
 /// `match id { "catpaw" => "CatPaw", ... }`：那种表漏一家不会报错，
 /// 只会让界面上少一个名字。
+/// `label_of` 的进程内缓存。
+///
+/// 为什么需要：`label_of` 对插件提供商要读 `plugins.json` + 每个 `pack.json`
+/// （一家约 2 次读盘）并抢插件宿主的 `lifecycle` 锁。插件输出日志的热路径
+/// （`plugin_host::logs::receive`，每行一次）因此绝不能再调它 —— 那把锁一旦
+/// 被某个跨 `.await` 的 RPC 持有，泵线程就会永久阻塞，插件 stdout 管道随之堵死，
+/// 形成「等 RPC → 泵堵 → 插件写阻塞 → RPC 永不返回」的死锁（见 logs.rs 的说明）。
+static LABEL_CACHE: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+
+fn label_cache() -> &'static std::sync::RwLock<std::collections::HashMap<String, String>> {
+    LABEL_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+/// 只读缓存解析展示名：**不读盘、不抢插件宿主的锁**，未命中返回 `None`。
+///
+/// 插件日志泵专用（见模块头与 `logging` 的说明）：拿不到就用原始 id，
+/// 界面显示原始 id 远好过整进程卡死。
+pub fn label_of_cached(id: &str) -> Option<String> {
+    label_cache().read().ok().and_then(|map| map.get(id).cloned())
+}
+
 pub fn label_of(id: &str) -> String {
+    if let Some(hit) = label_of_cached(id) {
+        return hit;
+    }
+    let resolved = label_of_uncached(id);
+    if let Ok(mut map) = label_cache().write() {
+        map.insert(id.to_string(), resolved.clone());
+    }
+    resolved
+}
+
+fn label_of_uncached(id: &str) -> String {
     if id.starts_with(crate::server::core::custom_providers::ID_PREFIX) {
         if let Some(label) = crate::server::core::custom_providers::label_of(id) {
             return label;
