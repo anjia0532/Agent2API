@@ -181,20 +181,20 @@ pub fn scan_finish_reason(text: &str) -> Option<String> {
 
 /// 把上游流拉到「能判定是否被拒」为止（见模块头）。
 ///
-/// 入参是**未消费**的 `reqwest::Response`（调用点在本函数之后不再需要它）：
+/// 入参是**未消费**的 [`UpstreamBody`]（调用点在本函数之后不再需要它）：
 /// 状态码与响应头在这里取出，字节流被包上进空闲守卫（与 `ForwardStream::new`
 /// 同一件事，只是提前到这里 —— 预读期间上游卡住也不能把请求挂死）。
-pub async fn hold_head(response: reqwest::Response) -> HeldHead {
+///
+/// 入参从 `reqwest::Response` 换成 `UpstreamBody` 是「两条出网栈合流」的一部分
+/// （见 `upstream::request` 的模块头）：本函数只关心状态码 + 头 + 字节流，
+/// 与 TLS 后端无关。错误描述这一步已经在 `UpstreamBody` 构造时做过，
+/// 这里直接透传即可。
+pub async fn hold_head(response: super::request::UpstreamBody) -> HeldHead {
     let status = response.status().as_u16();
     let headers = response.headers().clone();
-    // 与 `ForwardStream::new` / 聚合器同款：reqwest 错误就地描述成文案折进 io::Error
-    let inner = response.bytes_stream().map(|item| {
-        item.map_err(|error| {
-            std::io::Error::other(crate::server::core::egress::describe_error_detail(&error))
-        })
-    });
+    let inner = response.into_stream();
     let mut source = stall::idle_guard(
-        Box::pin(inner),
+        inner,
         Duration::from_millis(config::timeout_settings().stream_idle_ms()),
     );
     let mut buffered: Vec<u8> = Vec::new();

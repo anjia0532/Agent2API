@@ -60,7 +60,25 @@ const SCOPED_RUNTIME_IDS: [&str; 13] = [
 /// 千问办公国内版完全一样：插件装了、账号也加得上，但界面上看不到这家。
 /// 同时从 [`SCOPED_RUNTIME_IDS`] 移出：Kiro 的凭证、错误码与目录快照都由
 /// 插件自己定义，不再需要网关的严格投影与「同一次往返必带远程快照」约束。
-const SUSPENDED_IDS: [&str; 17] = [
+///
+/// ── CodeBuddy（`buddy`）为什么在停用名单里（2026-11）──────────
+/// 这是**产品取舍**，不是「没有实现」：本项目的上游身份只有 WorkBuddy 一家，
+/// CodeBuddy 渠道不再作为可选供应商提供。插件里那家仍然完整（`buddy`），
+/// 因此这里只摘入口、不删实现 —— 与上面几家（qwenwork-intl 等）同一套做法：
+///   · `is_suspended` 让注册、添加账号入口、目录刷新全部跳过它
+///     （`pack_view` 的 providers 列表直接把它过滤掉，所以「添加账号」里不再出现）；
+///   · 存量 `buddy` 账号记录**数据仍留在库里、身份仍被识别**（`is_known_provider_id`
+///     为真，导入导出与错误分类照旧按这家处理），但按 `store_view::account_visible`
+///     的口径**从界面隐藏** —— 与 qwenwork-intl 停用时的行为完全一致；
+///   · 想恢复只需把 `"buddy"` 从本名单移出，插件侧代码不用动。
+///
+/// 注意**不要**顺手去动 `core::client::catalog` 里那条 `id: "codebuddy"`：
+/// 那是**入站客户端识别**（判断是哪个客户端在调本网关，用于日志与报表归类），
+/// 与「上游渠道供应商」是两套完全不同的表，删了会让 CodeBuddy 客户端的请求
+/// 从报表里掉进 `other`。同理 `agents` / `login` 里的 `CodeBuddy` 字样是
+/// WorkBuddy 官方客户端的**引擎名与登录域**（`CodeBuddyExtension` 凭证目录、
+/// `codebuddy.cn`），删了会直接打断 WorkBuddy 自己的凭证发现与网页登录。
+const SUSPENDED_IDS: [&str; 18] = [
     "cursor",
     "devin",
     "factory",
@@ -78,6 +96,8 @@ const SUSPENDED_IDS: [&str; 17] = [
     "chatgpt-subscription",
     "copilot-subscription",
     "gemini-subscription",
+    // CodeBuddy 渠道：产品取舍（只留 WorkBuddy），见上方说明。
+    "buddy",
 ];
 
 /// 本家是不是「千问办公」那一族（国内版 / 国际版 / 企业版）。

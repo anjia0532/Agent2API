@@ -283,6 +283,9 @@ pub(crate) async fn forward(
         proxy,
         // 自定义家没有能力位（用户自己配的出口就是唯一口径：配了就代理，没配就直连）
         system_proxy_when_unset: false,
+        // 自定义家也不套指纹档：用户配的是任意第三方端点，冒充官方客户端
+        // 对它没有意义（甚至可能被当成异常），一律走默认的 rustls 栈
+        tls_profile: crate::server::core::tls_profile::TlsProfile::Off,
     };
     let response = send_chat_request(&transport)
         .await
@@ -614,6 +617,8 @@ async fn forward_translated(
         proxy,
         // 自定义家没有能力位（用户自己配的出口就是唯一口径：配了就代理，没配就直连）
         system_proxy_when_unset: false,
+        // 同上：自定义家不套指纹档，一律走默认的 rustls 栈
+        tls_profile: crate::server::core::tls_profile::TlsProfile::Off,
     };
     let response = send_chat_request(&transport)
         .await
@@ -720,19 +725,14 @@ impl ProtocolTranslateStream {
     fn new(
         kind: OutboundKind,
         model: &str,
-        response: reqwest::Response,
+        response: crate::server::core::upstream::request::UpstreamBody,
         telemetry: &Arc<RequestTelemetry>,
     ) -> Self {
-        use futures::StreamExt;
-        // 上游字节 → io::Error（描述成文案）→ 空闲守卫（设置页「请求超时」
-        // 的「流式响应空闲超时」，与 chat 路径同一份口径、同一个实现）
-        let described = response.bytes_stream().map(|item| {
-            item.map_err(|error| {
-                std::io::Error::other(crate::server::core::egress::describe_error_detail(&error))
-            })
-        });
+        // 上游字节流的错误已在 `UpstreamBody` 构造时描述成文案（见
+        // `upstream::request` 的模块头：两条出网栈在那里合流）；空闲守卫用
+        // 设置页「请求超时」的「流式响应空闲超时」，与 chat 路径同一份口径
         let guarded = crate::server::core::upstream::stall::idle_guard(
-            Box::pin(described),
+            response.into_stream(),
             std::time::Duration::from_millis(
                 crate::server::config::timeout_settings().stream_idle_ms(),
             ),

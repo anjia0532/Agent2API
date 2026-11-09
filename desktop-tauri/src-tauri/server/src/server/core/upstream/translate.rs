@@ -76,22 +76,20 @@ pub struct AnthropicToChatStream {
 
 impl AnthropicToChatStream {
     /// `model` 是**上游真名**（下发帧里的 `model` 字段，见模块头第 2 条）。
+    ///
+    /// 入参是合流后的 [`super::request::UpstreamBody`]（不是 `reqwest::Response`）：
+    /// 两条出网栈（reqwest / wreq 指纹档）在传输层已经合流，本机只做协议翻译，
+    /// 与 TLS 后端无关 —— 见 `upstream::request` 的模块头。
     pub fn new(
-        response: reqwest::Response,
+        response: super::request::UpstreamBody,
         model: &str,
         telemetry: &Arc<super::usage::RequestTelemetry>,
     ) -> Self {
-        use futures::StreamExt;
-        // reqwest 错误就地描述成文案（折进 io::Error 之后只剩文本可读）；
-        // 空闲守卫用设置页「请求超时」的「流式响应空闲超时」那一档 ——
-        // 与 chat 路径、自定义家路径三处同源，改设置三处一起变
-        let described = response.bytes_stream().map(|item| {
-            item.map_err(|error| {
-                std::io::Error::other(crate::server::core::egress::describe_error_detail(&error))
-            })
-        });
+        // 上游字节流的错误已在 `UpstreamBody` 构造时描述成文案（折进 io::Error
+        // 之后只剩文本可读）；空闲守卫用设置页「请求超时」的「流式响应空闲
+        // 超时」那一档 —— 与 chat 路径、自定义家路径三处同源，改设置三处一起变
         let guarded = super::stall::idle_guard(
-            Box::pin(described),
+            response.into_stream(),
             Duration::from_millis(crate::server::config::timeout_settings().stream_idle_ms()),
         );
         Self {
@@ -176,22 +174,17 @@ pub struct AiSdkNdjsonToChatStream {
 
 impl AiSdkNdjsonToChatStream {
     /// `model` 是**上游真名**（下发帧里的 `model` 字段，见模块头）。
+    ///
+    /// 入参是合流后的 [`super::request::UpstreamBody`]，理由同
+    /// [`AnthropicToChatStream::new`]。
     pub fn new(
-        response: reqwest::Response,
+        response: super::request::UpstreamBody,
         model: &str,
         telemetry: &Arc<super::usage::RequestTelemetry>,
     ) -> Self {
-        use futures::StreamExt;
-        // reqwest 错误就地描述成文案（折进 io::Error 之后只剩文本可读）；
-        // 空闲守卫用设置页「请求超时」的「流式响应空闲超时」那一档 ——
-        // 与 chat 路径、Anthropic 那条三处同源，改设置三处一起变
-        let described = response.bytes_stream().map(|item| {
-            item.map_err(|error| {
-                std::io::Error::other(crate::server::core::egress::describe_error_detail(&error))
-            })
-        });
+        // 错误描述已在 `UpstreamBody` 构造时做过；空闲守卫与另外三台同源
         let guarded = super::stall::idle_guard(
-            Box::pin(described),
+            response.into_stream(),
             Duration::from_millis(crate::server::config::timeout_settings().stream_idle_ms()),
         );
         Self {
@@ -283,22 +276,17 @@ pub struct ChatglmToChatStream {
 
 impl ChatglmToChatStream {
     /// `model` 是**上游真名**（下发帧里的 `model` 字段，见模块头）。
+    ///
+    /// 入参是合流后的 [`super::request::UpstreamBody`]，理由同
+    /// [`AnthropicToChatStream::new`]。
     pub fn new(
-        response: reqwest::Response,
+        response: super::request::UpstreamBody,
         model: &str,
         telemetry: &Arc<super::usage::RequestTelemetry>,
     ) -> Self {
-        use futures::StreamExt;
-        // reqwest 错误就地描述成文案（折进 io::Error 之后只剩文本可读）；
-        // 空闲守卫用设置页「请求超时」的「流式响应空闲超时」那一档 ——
-        // 与另外三台四处同源，改设置四处一起变
-        let described = response.bytes_stream().map(|item| {
-            item.map_err(|error| {
-                std::io::Error::other(crate::server::core::egress::describe_error_detail(&error))
-            })
-        });
+        // 错误描述已在 `UpstreamBody` 构造时做过；空闲守卫与另外三台同源
         let guarded = super::stall::idle_guard(
-            Box::pin(described),
+            response.into_stream(),
             Duration::from_millis(crate::server::config::timeout_settings().stream_idle_ms()),
         );
         Self {
@@ -387,22 +375,14 @@ impl AntigravityToChatStream {
     /// 签名缓存兜底档的写入键，拿不到给空串 —— 见
     /// `protocol::antigravity_signature_cache` 的模块头）。
     pub fn new(
-        response: reqwest::Response,
+        response: super::request::UpstreamBody,
         model: &str,
         session: &str,
         telemetry: &Arc<super::usage::RequestTelemetry>,
     ) -> Self {
-        use futures::StreamExt;
-        // reqwest 错误就地描述成文案（折进 io::Error 之后只剩文本可读）；
-        // 空闲守卫用设置页「请求超时」的「流式响应空闲超时」那一档 ——
-        // 与另外两台三处同源，改设置三处一起变
-        let described = response.bytes_stream().map(|item| {
-            item.map_err(|error| {
-                std::io::Error::other(crate::server::core::egress::describe_error_detail(&error))
-            })
-        });
+        // 错误描述已在 `UpstreamBody` 构造时做过；空闲守卫与另外三台同源
         let guarded = super::stall::idle_guard(
-            Box::pin(described),
+            response.into_stream(),
             Duration::from_millis(crate::server::config::timeout_settings().stream_idle_ms()),
         );
         Self {

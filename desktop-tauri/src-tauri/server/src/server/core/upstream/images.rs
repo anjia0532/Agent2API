@@ -27,7 +27,8 @@ impl ImageFailure {
 }
 
 pub(super) enum ImageResponse {
-    Live(reqwest::Response),
+    /// 上游原始响应（两条出网栈合流后的形态，见 `upstream::request`）
+    Live(super::request::UpstreamBody),
     Complete(Value),
 }
 
@@ -41,7 +42,7 @@ impl ImageResponse {
 }
 
 pub(super) async fn collect(
-    response: reqwest::Response,
+    response: super::request::UpstreamBody,
     kind: ImageResponseKind,
     transport: &super::request::TransportRequest,
     telemetry: &Arc<RequestTelemetry>,
@@ -72,7 +73,7 @@ pub(super) async fn collect(
 }
 
 async fn collect_body(
-    response: reqwest::Response,
+    response: super::request::UpstreamBody,
     kind: ImageResponseKind,
     transport: &super::request::TransportRequest,
     telemetry: &Arc<RequestTelemetry>,
@@ -94,7 +95,7 @@ async fn collect_body(
     if let Some(capture) = capture.as_deref() {
         capture.attach_response(status, response.headers());
     }
-    let mut stream = response.bytes_stream();
+    let mut stream = response.into_stream();
     let mut bytes = Vec::new();
     let mut lines = SseLineBuffer::new();
     let mut total = 0usize;
@@ -210,7 +211,7 @@ async fn collect_body(
 /// ── 换原图失败不致命 ────────────────────────────────────────
 /// 拿不到原图就退回预览：有图总比报错好，只记一行日志。
 async fn doubao_body(
-    response: reqwest::Response,
+    response: super::request::UpstreamBody,
     transport: &super::request::TransportRequest,
     telemetry: &Arc<RequestTelemetry>,
 ) -> Result<Value, ImageFailure> {
@@ -221,7 +222,7 @@ async fn doubao_body(
     if let Some(capture) = capture.as_deref() {
         capture.attach_response(status, response.headers());
     }
-    let mut stream = response.bytes_stream();
+    let mut stream = response.into_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk =

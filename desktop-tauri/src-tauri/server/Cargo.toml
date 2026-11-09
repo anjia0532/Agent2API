@@ -87,6 +87,35 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "mul
 # 的 Mozilla 根集，只是两家依赖锁在 0.26 / 1.x 两个版本上，属同一套数据，
 # 不是第二套 TLS 栈；刻意不用 native-roots，免得再拉平台证书库那一串依赖）。
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+# ── 指纹化 TLS（只有 WorkBuddy 对话链路用，见 core/tls_profile.rs）──
+# wreq 是 reqwest 的**硬分叉**（TLS 换成 BoringSSL），能逐字节控制 ClientHello
+# 的形状 —— reqwest + rustls 做不到（rustls 不暴露扩展顺序、GREASE、密码套件
+# 的线上顺序）。用途只有一个：让 workbuddy 的对话请求发出与官方客户端相同的
+# JA3（验收目标见 `core::tls_profile` 的模块头）。
+#
+# ── 为什么**不**把整个网关换成 wreq ──────────────────────────
+# reqwest 在本 crate 有 100+ 处引用、覆盖 40 多家 provider 的全部出网（登录、
+# 签到、计费、更新、云同步…）。换栈等于把 40 多家的出网行为一起押上，而这些
+# 家的指纹口径**本来就不该变**。所以这里只是**并存**：`egress::client_for`
+# 仍返回 reqwest Client，只有 `client_for_profile(.., TlsProfile::WorkBuddyOfficial)`
+# 返回 wreq Client。
+#
+# ── feature 为什么这么选 ────────────────────────────────────
+#   json    —— 生图换无水印那一步要 `.json()`（见 upstream/images.rs）
+#   stream  —— SSE 要 `bytes_stream()`（对话链路的核心）
+#   socks   —— 出口代理要支持 socks5 / socks5h（与 reqwest 的 `socks` 同义）
+#   multipart —— 插件上传信封的 wreq 版装配（见 upstream/multipart.rs）；
+#                对话链路当前不用它，但 `TransportRequest` 是共用形态，
+#                缺这条腿会在将来某次组合里变成运行期错配
+# 刻意**不开** default-features（默认带 webpki-roots + tokio-rt）：
+#   · 根证书集：本仓一律用 webpki-roots 的 Mozilla 根集（与 reqwest 的
+#     `rustls-tls` 同一套数据），关掉默认后 wreq 会退回系统信任库
+#     （`set_default_verify_paths`）—— 那样容器里没装 ca-certificates 就会
+#     全线握手失败。因此 `webpki-roots` 必须显式打开（见下一行）。
+#   · 运行时：wreq 没有默认 runtime 会 panic（`wreq::rt` 的 `if_no_rt!`），
+#     `tokio-rt` 同样必须显式打开。
+# `auto_sys_proxy` 在 wreq 里默认开启，无需 `system-proxy` feature。
+wreq = { version = "0.16", default-features = false, features = ["json", "stream", "socks", "multipart", "webpki-roots", "tokio-rt"] }
 # 只读 Clash Verge 配置，不管理或运行代理内核。
 serde_yaml = "0.9"
 # DSH 的 Cordis 配置含序列、注释和 !!js 标签，编辑时保留未触及的语法树。

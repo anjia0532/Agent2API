@@ -38,6 +38,8 @@ async fn mock_upstream(
             proxy: None,
             // 测试替身按默认能力位（false = 直连），与生产里不带这一步的家同款
             system_proxy_when_unset: false,
+            // 测试替身一律走默认 rustls 栈（指纹档另有自己的单测）
+            tls_profile: crate::server::core::tls_profile::TlsProfile::Off,
         },
         hits,
         task,

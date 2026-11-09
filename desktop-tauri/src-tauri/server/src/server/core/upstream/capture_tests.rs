@@ -14,13 +14,22 @@ const CHAT: &str = concat!(
     "data: [DONE]\n\n"
 );
 
-fn response(body: &'static str) -> reqwest::Response {
-    axum::http::Response::builder()
-        .status(200)
-        .header("content-type", "text/event-stream")
-        .body(body)
-        .unwrap()
-        .into()
+/// 构造一个「已经到手」的上游响应（两条出网栈合流后的形态）。
+///
+/// 测试只关心协议解析，不关心 TLS 后端 —— 直接拼一个 `UpstreamBody`，
+/// 跳过整条 HTTP 栈。
+fn response(body: &'static str) -> request::UpstreamBody {
+    let headers = axum::http::HeaderMap::from_iter([(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/event-stream"),
+    )]);
+    request::UpstreamBody::from_stream(
+        axum::http::StatusCode::OK,
+        headers,
+        Box::pin(futures::stream::once(async move {
+            Ok(bytes::Bytes::from_static(body.as_bytes()))
+        })),
+    )
 }
 
 fn telemetry() -> (Arc<usage::RequestTelemetry>, Arc<TrafficCapture>) {

@@ -137,6 +137,9 @@ pub mod tool_services;
 // 的数据底座，见该模块头。纯读，不依赖 ServerState。
 pub mod system_info;
 pub mod task_state;
+// 出网 TLS 指纹档位（只有 WorkBuddy 对话链路用它，其余家恒 Off）：
+// 为什么需要、指纹规格、以及「空 ALPN ⇒ 只能 HTTP/1.1」这个代价，见模块头
+pub mod tls_profile;
 /// Trae 历史模型 ID（`-solo` / `-solo-max`）的一次性清理：见模块头。
 pub(crate) mod trae_model_ids;
 pub mod update;

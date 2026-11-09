@@ -88,6 +88,7 @@ use crate::server::core::providers::readiness;
 use crate::server::core::providers::{kind_from_id, meta};
 #[cfg(test)]
 use crate::server::core::providers::adapter::adapter_for;
+use crate::server::core::tls_profile::TlsProfile;
 // `ProviderKind` 只被 `provider_loop/tests.rs` 通过 `super::*` 用到；
 // 生产代码已经不再需要它（分派改成 `adapter_by_id`）。留着这个 re-import
 // 比让测试自己写全路径更贴合既有写法。
@@ -1292,6 +1293,11 @@ async fn attempt_queue(
                 // 能力位由适配器给；账号已配代理或本次显式指定了直连/节点时它不参与
                 system_proxy_when_unset: ctx.proxy_override.is_none()
                     && adapter.system_proxy_when_unset(),
+                // 出网 TLS 指纹档位：由 **provider id** 决定（唯一判定入口见
+                // `TlsProfile::from_provider_id`）。当前只有 WorkBuddy 两个地区
+                // 是非 Off —— 它们要冒充官方桌面端的 ClientHello；其余家恒 Off，
+                // 走原来的 reqwest + rustls 路径，行为与改动前逐字等价。
+                tls_profile: TlsProfile::from_provider_id(provider_id),
             };
             // ── 调试模式：抓一份即将发出去的原始报文 ──────────────────
             // 位置在 `build_chat_request` 之后（URL / 头 / body 都已定稿）。
@@ -2199,10 +2205,14 @@ async fn attempt_queue(
     Err(GatewayError::with_status(500, "上游转发重试次数超限"))
 }
 
-/// 门控后的 Chat 响应形态：`Live` = 未消费的 `Response`（原样直通）；
+/// 门控后的 Chat 响应形态：`Live` = 未消费的响应（原样直通）；
 /// `Held` = 预读产物（用预读字节 + 剩余流重建，见 `upstream::refusal`）。
+///
+/// `Live` 里装的是 [`super::request::UpstreamBody`]（不是 `reqwest::Response`）：
+/// 两条出网栈（reqwest / wreq 指纹档）已在传输层合流，编排层不该知道这一次
+/// 用的是哪条 —— 见 `upstream::request` 的模块头。
 enum Gate {
-    Live(reqwest::Response),
+    Live(super::request::UpstreamBody),
     Held(refusal::HeldHead),
 }
 
@@ -2829,7 +2839,7 @@ fn cancelled_failure() -> OutboundFailure {
 async fn send_or_cancel(
     network: &mut super::network_fallback::Fallback,
     telemetry: &crate::server::core::upstream::usage::RequestTelemetry,
-) -> Result<reqwest::Response, super::request::UpstreamRequestError> {
+) -> Result<super::request::UpstreamBody, super::request::UpstreamRequestError> {
     let Some(token) = telemetry.cancel_token() else {
         return network.send().await;
     };

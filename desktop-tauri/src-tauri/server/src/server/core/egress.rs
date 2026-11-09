@@ -9,6 +9,16 @@
 //! reqwest 的等价物是 `Client`：`Client` 内部自带连接池，因此「一个出口一个
 //! Client」就是「一个出口一个连接池」。
 //!
+//! ── 指纹化 TLS 的那一档（wreq）──────────────────────────────
+//! 本模块同时管着两套 Client 缓存：
+//!   · `CLIENTS`：reqwest（rustls）——**默认路径**，全部 40 多家 provider 都走它；
+//!   · `FINGERPRINTED`：wreq（BoringSSL）——只服务 `TlsProfile` 非 Off 的家
+//!     （当前只有 WorkBuddy，见 `core::tls_profile`）。
+//! 两套缓存**刻意分开**：`HashMap` 的 value 类型不同（`Arc<reqwest::Client>` vs
+//! `Arc<wreq::Client>`），混在一张表里要么加一层枚举、要么每次取用都多一次
+//! 分支判定；分成两张表则「取哪张表」在入口处就由 profile 定死了，热路径上
+//! 不多一次比较。两套的淘汰策略、键构造、构造失败兜底逐条同源。
+//!
 //! ── 超时旋钮的映射（重要：Node 与 reqwest 不是一一对应）──────
 //! Node 版（undici）给的是三个**传输层**超时：
 //!   connectTimeout: 30s     TCP 建连（含到代理的那一段）
@@ -32,6 +42,7 @@
 //! 四个阶段真正的判定在转发层自己的计时器上（连接除外，它只能用建 Client
 //! 时的旋钮）：等待响应头在 `upstream::request`、流空闲在 `upstream::ForwardStream`、
 //! 非流式总预算在 `upstream::aggregate`。这里的两项只是传输层兜底。
+//! wreq 的 `connect_timeout` / `read_timeout` 与 reqwest **同名同义**，映射逐项照抄。
 //!
 //! ── 缓存淘汰 ────────────────────────────────────────────────
 //! Node 版：`MAX_DISPATCHERS = 24`，超出时关掉**最久未用**的那个（Map 保持
@@ -51,6 +62,7 @@ use sha2::{Digest, Sha256};
 
 use crate::server::config::TimeoutSettings;
 use crate::server::core::proxies::ResolvedProxy;
+use crate::server::core::tls_profile::TlsProfile;
 use crate::server::logging;
 
 /// 默认 User-Agent，**必须设置**。
@@ -103,6 +115,25 @@ struct ClientCache {
 
 static CLIENTS: Mutex<Option<ClientCache>> = Mutex::new(None);
 
+/// 指纹化 TLS（wreq）那套缓存的条目，结构与 [`CacheEntry`] 逐项同形。
+///
+/// 为什么不能与 reqwest 那张表共用：两边的 `Client` 是**不同 crate 的类型**
+/// （`wreq::Client` 是 reqwest 的硬分叉，不是它的 re-export），塞进同一张
+/// `HashMap` 需要一层枚举包装，而「取哪张表」在入口处就已经由 profile 定死 ——
+/// 分成两张表让热路径少一次比较，也让「Off 档永不触碰 wreq」在类型上可见。
+struct FingerprintedEntry {
+    used_at: u64,
+    client: Arc<wreq::Client>,
+}
+
+#[derive(Default)]
+struct FingerprintedCache {
+    entries: HashMap<String, FingerprintedEntry>,
+    clock: u64,
+}
+
+static FINGERPRINTED: Mutex<Option<FingerprintedCache>> = Mutex::new(None);
+
 /// 缓存键不保存明文认证信息。
 ///
 /// 直连（proxy 为 None）不在这里 —— 它走独立的 `DIRECT` 键，
@@ -118,6 +149,14 @@ const DIRECT_KEY: &str = "__direct__";
 /// 把值放进键里，「改设置 → 下一次取用自动命中新键 → 新客户端」就是自然结果，
 /// 旧值对应的条目由 LRU 淘汰（在途请求仍持着旧 Client 的 Arc 跑完）。
 fn cache_key(proxy: Option<&ResolvedProxy>, timeouts: &TimeoutSettings) -> String {
+    // 默认档（Off）**不拼** profile 段：键的字节与改动前逐字相同，
+    // 于是「Off 路径等价」连缓存命中面都不变（见 `client_for` 的说明）。
+    format!("{}{}", egress_key(proxy, timeouts), profile_suffix(TlsProfile::Off))
+}
+
+/// 出口维度的键（不含 profile）—— 两套缓存共用这一段，保证「同一个出口」
+/// 在两边是同一个字符串。
+fn egress_key(proxy: Option<&ResolvedProxy>, timeouts: &TimeoutSettings) -> String {
     let egress = match proxy {
         None => DIRECT_KEY.to_string(),
         Some(proxy) => {
@@ -136,6 +175,22 @@ fn cache_key(proxy: Option<&ResolvedProxy>, timeouts: &TimeoutSettings) -> Strin
         timeouts.connect_ms(),
         timeouts.read_timeout_backstop_ms()
     )
+}
+
+/// profile 维度的键后缀：`Off` 是**空串**（键与改动前逐字节相同），
+/// 其余档位拼 `|t<name>`。
+///
+/// 为什么 profile 必须进键：同一个出口（例如同一个代理）可能同时被
+/// WorkBuddy（指纹档）和别家（默认档）使用。若共用一条缓存，先建的那一个
+/// Client 会被另一档复用 —— 于是要么 WorkBuddy 的请求悄悄走回 rustls
+/// （指纹失效），要么别家的请求被套上 BoringSSL 指纹（多一层失败面）。
+/// 这正是「同一出口的两种指纹会串用连接池」的那个 bug，靠键里加一维避免。
+fn profile_suffix(profile: TlsProfile) -> &'static str {
+    match profile {
+        TlsProfile::Off => "",
+        // 非 Off 档位都带 `|t<name>` 前缀；name() 的返回值是稳定字面量
+        TlsProfile::WorkBuddyOfficial => "|tworkbuddy-official",
+    }
 }
 
 /// 构造代理 URI：`协议://[用户名[:密码]@]主机:端口`。
@@ -490,6 +545,215 @@ fn lock_clients() -> std::sync::MutexGuard<'static, Option<ClientCache>> {
     }
 }
 
+// ─── 指纹化 TLS 出口（wreq / BoringSSL）──────────────────────
+//
+// 这一节与上面 reqwest 那套**并列**：`client_for` 一个字节都不改，指纹档位
+// 走 `client_for_profile`。两套的取舍逐条同源（超时映射、代理 URI、LRU、
+// 构造失败兜底），差别只有「TLS 后端」与「ClientHello 形状」。
+
+/// 取指纹档 Client 缓存的锁（中毒策略与 [`lock_clients`] 同）。
+fn lock_fingerprinted() -> std::sync::MutexGuard<'static, Option<FingerprintedCache>> {
+    match FINGERPRINTED.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// 指纹档的 ClientBuilder 公共设置：与 [`base_builder`] 逐项对应。
+///
+/// 每一项都刻意与 reqwest 那版**同值同义**，理由见各自的注释：
+///   · `connect_timeout` / `read_timeout` —— 与 reqwest 同名同义，映射照抄；
+///   · `user_agent` —— reqwest 默认不发 UA、wreq 也不发，计费接口缺 UA 会 403
+///     （见 `DEFAULT_USER_AGENT`），所以同样显式设；
+///   · 连接池两项 —— 与 reqwest 同值（90 秒空闲 / 每主机 8 条）。
+///
+/// 与 reqwest 的**有意差异**：这里**不设** `redirect` 策略。wreq 的默认
+/// （`redirect::Policy::none()`）本来就是不跟跳转，而对话链路的上游都是
+/// 单跳 POST —— 设与不设行为相同，不设少一个依赖面。
+fn fingerprinted_builder(timeouts: &TimeoutSettings) -> wreq::ClientBuilder {
+    wreq::Client::builder()
+        .connect_timeout(Duration::from_millis(timeouts.connect_ms()))
+        .read_timeout(Duration::from_millis(timeouts.read_timeout_backstop_ms()))
+        .user_agent(DEFAULT_USER_AGENT)
+        .pool_idle_timeout(Some(Duration::from_secs(90)))
+        .pool_max_idle_per_host(8)
+}
+
+/// 代理安装：与 [`build_client_with`] 的 `Some(proxy)` 分支逐字同义。
+///
+/// `build_proxy_url` 直接复用（socks5 → socks5h 的映射同样成立：wreq 的
+/// connector 认 `socks5h` 为**远端解析**，见 `wreq::conn::connector`），
+/// 用户名/密码仍由 URI 携带 —— wreq 的 `Proxy::all` 同样会从 URI 里取 basic auth。
+fn apply_fingerprinted_proxy(
+    builder: wreq::ClientBuilder,
+    proxy: &ResolvedProxy,
+) -> Result<wreq::ClientBuilder, String> {
+    let port = proxy
+        .port
+        .ok_or_else(|| format!("代理端口非法（{}）", describe_proxy(proxy)))?;
+    let url = build_proxy_url(&ResolvedProxy { port: Some(port), ..proxy.clone() });
+    let parsed = wreq::Proxy::all(&url)
+        .map_err(|error| format!("代理地址无效（{}）: {error}", describe_proxy(proxy)))?;
+    // `Builder::proxy()` 会同时关掉系统代理自动探测（与 reqwest 同语义，
+    // 见 `build_client` 的说明）—— 出口由账号配置决定，不能被环境变量改写
+    Ok(builder.proxy(parsed))
+}
+
+/// 构造一个指纹档 Client。
+///
+/// ── 两级降级（绝不 panic，release 是 panic=abort）──────────────
+/// 1. 首选：带 `sigalgs_list` 的完整指纹；
+/// 2. 若 `Client::build()` 报错（只可能是 BoringSSL 拒绝了某个配置串 ——
+///    比如上游 crate 改了密码套件名），退回**不带** `sigalgs_list` 的那份：
+///    JA3 不含签名算法列表，目标指纹仍然对得上；
+/// 3. 仍失败则返回 Err，由 [`client_for_profile`] 兜底到 reqwest 客户端
+///    （指纹对不上 = 可能被上游当成非官方客户端，但**不会**让请求发不出去）。
+fn build_fingerprinted_client(
+    proxy: Option<&ResolvedProxy>,
+    timeouts: &TimeoutSettings,
+    profile: TlsProfile,
+) -> Result<wreq::Client, String> {
+    let build = |options: Option<wreq::tls::TlsOptions>| -> Result<wreq::Client, String> {
+        let mut builder = fingerprinted_builder(timeouts).tls_options(options);
+        match proxy {
+            // 显式关闭系统代理探测：与 reqwest 那边同一条口径（直连就是直连）
+            None => builder = builder.no_proxy(),
+            Some(proxy) => builder = apply_fingerprinted_proxy(builder, proxy)?,
+        }
+        builder
+            .build()
+            .map_err(|error| format!("创建指纹出网客户端失败: {error}"))
+    };
+    match build(profile.tls_options()) {
+        Ok(client) => Ok(client),
+        Err(first) => {
+            logging::log(
+                "[Upstream]",
+                &format!("⚠️ {first}（指纹档退回不含签名算法列表的配置）"),
+            );
+            build(profile.tls_options_without_sigalgs())
+        }
+    }
+}
+
+/// 取（或创建）某个出口 + 某个指纹档位对应的 wreq Client。
+///
+/// `Off` 档**不该**走到这里（调用方应先按档位分流）；真走到了就返回
+/// `None`，由调用方退回 [`client_for`] —— 让「Off = reqwest 路径」这条
+/// 不变量在任何调用姿势下都成立。
+///
+/// 缓存键 = [`cache_key`] 的出口维度 + profile 后缀（见 [`profile_suffix`]）：
+/// 同一个出口的不同指纹档各有一份连接池，绝不串用。
+pub fn client_for_profile(
+    proxy: Option<&ResolvedProxy>,
+    profile: TlsProfile,
+) -> Option<Arc<wreq::Client>> {
+    if profile == TlsProfile::Off {
+        return None;
+    }
+    let timeouts = crate::server::config::timeout_settings();
+    let key = format!("{}{}", egress_key(proxy, &timeouts), profile_suffix(profile));
+    // ① 先查缓存（快速路径）
+    {
+        let mut guard = lock_fingerprinted();
+        let cache = guard.get_or_insert_with(FingerprintedCache::default);
+        cache.clock += 1;
+        let now = cache.clock;
+        if let Some(entry) = cache.entries.get_mut(&key) {
+            entry.used_at = now;
+            return Some(entry.client.clone());
+        }
+    }
+    // ② 未命中才构造（锁外：与 client_for 同一理由，代理 URI 的 socks 分支会
+    //    做一次阻塞式 DNS 解析，持锁不阻塞是硬约束）
+    let client = match build_fingerprinted_client(proxy, &timeouts, profile) {
+        Ok(client) => Arc::new(client),
+        Err(error) => {
+            // 兜底到默认档：**不缓存**这条兜底客户端 —— 它来自 reqwest 那套
+            // 缓存（本身已有 LRU 与键），这里再存一份会让「构造失败」被永久
+            // 记住，而失败原因可能只是临时的（比如代理端口刚被改）。
+            logging::log(
+                "[Upstream]",
+                &format!("⚠️ {error}；本次改走默认出网客户端（TLS 指纹与官方客户端不同）"),
+            );
+            return None;
+        }
+    };
+    // ③ 回填缓存（锁内只做插入与淘汰）
+    let mut guard = lock_fingerprinted();
+    let cache = guard.get_or_insert_with(FingerprintedCache::default);
+    cache.clock += 1;
+    let now = cache.clock;
+    let client = match cache.entries.get(&key) {
+        Some(entry) => entry.client.clone(),
+        None => {
+            while cache.entries.len() >= MAX_CLIENTS {
+                let Some(oldest) = cache
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.used_at)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                cache.entries.remove(&oldest);
+            }
+            cache
+                .entries
+                .insert(key, FingerprintedEntry { used_at: now, client: client.clone() });
+            client
+        }
+    };
+    Some(client)
+}
+
+/// [`resolved_client`] 的指纹档版本（同样的「不跟跳转 + 钉地址」语义）。
+///
+/// 只服务 `upstream::network_fallback` 的**地址容错**分支：那条路要按
+/// 「域名 → 候选 IP」钉住解析结果，不能复用 [`client_for_profile`] 的缓存
+/// （它的键里没有地址这一维）。因此这里与 [`resolved_client`] 一样**不进缓存**
+/// —— 每次新建，调用点只在「官方入口连不上、要换候选地址」时才走到。
+///
+/// `Off` 档返回 `None`，调用方据此走原来的 reqwest 版本。
+pub fn resolved_client_for_profile(
+    proxy: Option<&ResolvedProxy>,
+    system_proxy_when_unset: bool,
+    host: &str,
+    addresses: &[std::net::SocketAddr],
+    profile: TlsProfile,
+) -> Option<Result<wreq::Client, String>> {
+    if profile == TlsProfile::Off {
+        return None;
+    }
+    let timeouts = crate::server::config::timeout_settings();
+    // 与 `resolved_client` 同：跳转由调用方逐跳处理，这里一律不跟
+    let mut builder = fingerprinted_builder(&timeouts).redirect(wreq::redirect::Policy::none());
+    if !addresses.is_empty() {
+        // `resolve_to_addrs` 收 `Cow<'static, str>`（wreq 把覆盖表挂在
+        // `ClientBuilder` 上、要求 'static），所以这里必须给 owned String
+        builder = builder.resolve_to_addrs(host.to_string(), addresses.to_vec());
+    }
+    builder = match proxy {
+        Some(proxy) => {
+            if proxy.port.is_none_or(|port| port == 0) {
+                return Some(Err("代理端口无效".to_string()));
+            }
+            match apply_fingerprinted_proxy(builder, proxy) {
+                Ok(builder) => builder,
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        None if system_proxy_when_unset => builder,
+        None => builder.no_proxy(),
+    };
+    Some(
+        builder
+            .tls_options(profile.tls_options())
+            .build()
+            .map_err(|_| "无法创建指纹出站连接".to_string()),
+    )
+}
+
 // ─── 出口连通性测试 ─────────────────────────────────────────
 
 /// 出口连通性测试结果（对应 Node 版 testProxyConnectivity 的返回对象）。
@@ -628,13 +892,30 @@ pub async fn test_proxy(proxy: Option<&ResolvedProxy>) -> ConnectivityResult {
 ///
 /// 去重是必要的：reqwest 的若干层 source 文案会重复（如 `error sending request`）。
 pub fn describe_error_detail(error: &reqwest::Error) -> String {
+    describe_error_chain(error)
+}
+
+/// [`describe_error_detail`] 的 wreq 版本（指纹档链路用）。
+///
+/// 与 reqwest 那份**同一套下钻规则、同一份输出形状**（`分段 → 分段`、去重、
+/// 空链兜底「未知错误」），只是错误类型不同：`wreq::Error` 同样实现了
+/// `std::error::Error`（见该 crate 的 `impl StdError for Error`），所以两者
+/// 共用下面的 [`describe_error_chain`] —— 文案口径只有一处，日志里分不出
+/// 「这条是 rustls 报的还是 BoringSSL 报的」，正好也是我们想要的（对用户而言
+/// 都是「没连上 / 握手失败」）。
+pub fn describe_wreq_error_detail(error: &wreq::Error) -> String {
+    describe_error_chain(error)
+}
+
+/// [`describe_error_detail`] / [`describe_wreq_error_detail`] 的共同实现。
+fn describe_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     let mut parts: Vec<String> = Vec::new();
-    // 顶层 reqwest 错误自己的文案（含 URL 与超时语义）
+    // 顶层错误自己的文案（含 URL 与超时语义）
     let head = error.to_string();
     if !head.is_empty() {
         parts.push(head);
     }
-    let mut current: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    let mut current: Option<&(dyn std::error::Error + 'static)> = error.source();
     while let Some(source) = current {
         let text = source.to_string();
         if !text.is_empty() && !parts.iter().any(|part| part == &text) {

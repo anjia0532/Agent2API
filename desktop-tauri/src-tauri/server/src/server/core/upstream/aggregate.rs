@@ -59,17 +59,15 @@ pub struct AggregatedCompletion {
 /// 「整片只有换行」的分片在流式里会被丢掉，非流式若照抄就把同一个噪声以
 /// 词间换行的形式交给了客户端（见 `sse.rs` 模块头的实测）。
 pub async fn aggregate_sse_completion(
-    response: reqwest::Response,
+    response: super::request::UpstreamBody,
     telemetry: Arc<RequestTelemetry>,
     policy: FramePolicy,
 ) -> Result<AggregatedCompletion, GatewayError> {
-    // 与 `ForwardStream::new` 同款：reqwest 错误在这里就地描述成文案折进
-    // io::Error（`describe_error_detail` 只认 reqwest::Error）
+    // 与 `ForwardStream::new` 同款：上游字节流的错误在 `UpstreamBody` 构造时
+    // 已描述成文案折进 io::Error（见 `upstream::request` 的模块头），
+    // 这里只负责旁路采集
     let capture = telemetry.capture();
-    let stream = response.bytes_stream().map(move |item| {
-        let item = item.map_err(|error| {
-            std::io::Error::other(crate::server::core::egress::describe_error_detail(&error))
-        });
+    let stream = response.into_stream().map(move |item| {
         if let (Ok(bytes), Some(capture)) = (&item, &capture) {
             capture.push(bytes);
         }

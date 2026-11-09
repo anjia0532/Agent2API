@@ -642,24 +642,19 @@ impl ForwardStream {
     /// 装配（见 `sse::FramePolicy`）：两项都关时下发帧的字节与接入前完全一致
     /// （workbuddy 的透传逐字节不变是硬要求）。
     pub(super) fn new(
-        response: reqwest::Response,
+        response: request::UpstreamBody,
         slot: Option<InFlightGuard>,
         connection: ConnectionGuard,
         telemetry: Arc<usage::RequestTelemetry>,
         policy: FramePolicy,
     ) -> Self {
-        use futures::StreamExt;
-        // reqwest 错误在这里就地描述成文案（`describe_error_detail` 认的是
-        // reqwest::Error；折进 io::Error 之后 poll_next 只能拿到文本）
-        let inner = response.bytes_stream().map(|item| {
-            item.map_err(|error| {
-                std::io::Error::other(crate::server::core::egress::describe_error_detail(&error))
-            })
-        });
+        // 上游字节流的错误已在 `UpstreamBody` 构造时描述成文案（见
+        // `upstream::request` 的模块头：两条出网栈在那里合流）
+        let inner = response.into_stream();
         // 流式响应空闲超时（设置页「请求超时」第三项）：逐分片计时，
         // 收到新数据即重置；计时器在流启动时就武装（见 stall 的模块头）
         let guarded = stall::idle_guard(
-            Box::pin(inner),
+            inner,
             std::time::Duration::from_millis(
                 crate::server::config::timeout_settings().stream_idle_ms(),
             ),

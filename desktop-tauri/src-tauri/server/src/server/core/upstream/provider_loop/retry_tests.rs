@@ -166,6 +166,8 @@ async fn upstream(responses: Vec<(u16, &'static str, &'static str)>) -> MockUpst
             payload: "{}".into(),
             proxy: None,
             system_proxy_when_unset: false,
+            // 测试替身一律走默认 rustls 栈（指纹档另有自己的单测）
+            tls_profile: crate::server::core::tls_profile::TlsProfile::Off,
         },
         hits,
         task,

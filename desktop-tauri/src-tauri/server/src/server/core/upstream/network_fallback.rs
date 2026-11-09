@@ -63,7 +63,7 @@ impl Fallback {
         &self.current
     }
 
-    pub async fn send(&mut self) -> Result<reqwest::Response, UpstreamRequestError> {
+    pub async fn send(&mut self) -> Result<super::request::UpstreamBody, UpstreamRequestError> {
         self.attempts += 1;
         if self.policy.is_none() {
             return request::send_chat_request(&self.current).await;
@@ -77,6 +77,26 @@ impl Fallback {
             .into_iter()
             .map(|ip| SocketAddr::new(ip, 443))
             .collect();
+        // ── 指纹档优先 ──────────────────────────────────────────
+        // 地址容错要按「域名 → 候选 IP」钉住解析结果，与 `client_for_profile`
+        // 的缓存键维度不同（那里没有地址这一维），所以走专门的不进缓存的
+        // 构造入口。`Off` 档返回 None，落到下面原来的 reqwest 分支 ——
+        // 与改动前逐字等价。
+        if let Some(built) = egress::resolved_client_for_profile(
+            self.current.proxy.as_ref(),
+            self.current.system_proxy_when_unset,
+            &host,
+            &addresses,
+            self.current.tls_profile,
+        ) {
+            let client = built.map_err(|message| UpstreamRequestError {
+                message,
+                reason: "无法创建备用连接".into(),
+                safe_to_retry: true,
+                network_failure: false,
+            })?;
+            return request::send_chat_with_wreq(&self.current, &client).await;
+        }
         let client = egress::resolved_client(
             self.current.proxy.as_ref(),
             self.current.system_proxy_when_unset,

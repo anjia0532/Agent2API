@@ -9,8 +9,9 @@
 # ── 多架构：Rust 原生交叉编译 ────────────────────────────────
 # builder 固定跑在构建机的原生架构（$BUILDPLATFORM）：buildx 构建 arm64
 # 时 Rust 不进 QEMU（会慢几十倍），而是 rustup 加一个 aarch64 target
-# + 装 aarch64 的 C 工具链交叉编译。转发链路全是 rustls（纯 Rust），
-# rusqlite bundled 的 SQLite 与 ring 的 C/汇编使用该交叉工具链。
+# + 装 aarch64 的 C 工具链交叉编译。本仓库大部分转发链路走 rustls（纯 Rust），
+# 但 WorkBuddy 一家的出网是 BoringSSL（见 builder 阶段开头的说明），
+# 所以 C/汇编交叉工具链不止 rusqlite bundled 的 SQLite 与 ring 在用。
 #
 # ── 依赖缓存层 ──────────────────────────────────────────────
 # 先用空的 lib/bin 桩把全部依赖编一遍（首次几分钟），之后只改源码重新
@@ -20,6 +21,19 @@
 
 FROM --platform=$BUILDPLATFORM rust:1-bookworm AS builder
 WORKDIR /build
+# BoringSSL 的构建依赖（WorkBuddy 的 TLS 指纹伪装引入）。
+# server 依赖 wreq（reqwest 的硬分叉，TLS 后端换成 BoringSSL），它经 btls-sys
+# 用 cmake 现场编译一份 BoringSSL，并用 bindgen 生成绑定。构建机上必须有：
+#   cmake                -- btls-sys 的 build.rs 直接找它（缺了报 is cmake not installed）
+#   clang + libclang-dev -- bindgen 要它（缺了报 Unable to find libclang）
+#   nasm                 -- BoringSSL 在 x86_64 上的汇编（arm64 不用）
+#   pkg-config/build-essential -- 常规 C/C++ 工具链
+# 少任何一个，镜像构建都会在依赖编译阶段失败，而且是在拉完几百个 crate
+# 之后才炸，代价很高。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        cmake nasm clang libclang-dev pkg-config build-essential \
+    && rm -rf /var/lib/apt/lists/*
 
 # 可选：容器内 cargo 拉取 crates.io 走宿主代理（按需传入，默认不用）：
 #   docker build --build-arg HTTP_PROXY=http://host.docker.internal:7890 \
@@ -45,7 +59,8 @@ RUN case "$BUILDARCH/$TARGETARCH" in \
 RUN if [ "$TARGETARCH" = "arm64" ]; then \
         rustup target add aarch64-unknown-linux-gnu \
         && apt-get update \
-        && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+        && apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross \
         && rm -rf /var/lib/apt/lists/*; \
     fi
 # cc / cargo 按这两个变量找交叉工具（只在 arm64 构建时生效；amd64 原生用默认值）
