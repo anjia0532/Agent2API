@@ -90,11 +90,7 @@ impl AccountStore {
         })
     }
 
-    pub(crate) fn public_account_by_id(&self, id: &str) -> Option<Value> {
-        let cached = self.routing_snapshot();
-        let account = cached.public_by_id.get(id)?;
-        super::store_view::account_visible(routing::provider_of(account)).then(|| self.decorate_policy_cooldown(refresh_public_account(account), ""))
-    }
+    
 }
 
 pub(crate) fn refresh_public_account(account: &Value) -> Value {

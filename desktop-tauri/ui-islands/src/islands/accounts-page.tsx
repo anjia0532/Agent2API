@@ -31,6 +31,7 @@ import { DesktopLaunchRecovery } from './accounts-desktop-recovery'
 import { AccountsDialogs } from './accounts-dialogs'
 import { HiddenAccountsDrawer, HiddenAccountsEmptyNote, HiddenAccountsEntry, type HiddenAccountsDrawerHandle } from './accounts-hidden-notice'
 import { activeGroupSortRules, manualOrderBlockedMessage } from './accounts-group-settings'
+import { useDisplayClock } from '../../../ui-shared/use-display-clock'
 import { Badge, Spinner } from '@ui'
 import { Alert } from '@ui'
 
@@ -89,6 +90,7 @@ function syncHead(): void {
 
 function AccountsPage() {
   const store = React.useSyncExternalStore(subscribe, getStore)
+  const displayMinute = Math.floor(useDisplayClock() / 60_000)
   const listRef = React.useRef<HTMLDivElement | null>(null)
   /** 登记列设置之后强制重画一次用的本地计数器（不依赖 store 订阅的时序，见下） */
   const [, forceTick] = React.useReducer((tick: number) => tick + 1, 0)

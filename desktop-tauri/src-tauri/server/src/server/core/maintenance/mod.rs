@@ -510,7 +510,7 @@ pub async fn refresh_single(
     use crate::server::errors::GatewayError;
     let recorder = storage::Recorder::start(CREDENTIAL, "manual", None)
         .map_err(|error| GatewayError::with_status(503, error))?;
-    let before = types::accounts(store);
+    let before = types::account(store, id);
     let started = std::time::Instant::now();
     let result = async {
         if let Some(account) = store.public_account_by_id(id) {

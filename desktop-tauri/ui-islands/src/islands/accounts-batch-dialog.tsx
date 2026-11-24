@@ -18,6 +18,7 @@ import {
 import { allAccounts, findAccount, syncBalancesSnapshot } from './accounts-data'
 import { confirmBatchResult, refreshSavedAccounts } from './accounts-update'
 import { refreshAccountTokens, type BatchTokenRefreshProgress } from './accounts-batch-refresh'
+import { tokenRefreshSkipReason } from './accounts-authorization'
 import { limiterDraftOf, LimiterSection } from './accounts-dialog-limiter'
 import { readUsageDraft, UsageSettingsSection, usageDraftOf, type UsageDraft } from './accounts-dialog-usage'
 import { draftOfProxy, ProxyForm, readProxyDraft, type ProxyDraft } from './accounts-proxy-form'
@@ -58,12 +59,19 @@ export function BatchDialog({ ids, action, onClose }: { ids: string[]; action: s
   const [result, setResult] = React.useState<React.ReactNode>('')
   const [refreshProgress, setRefreshProgress] = React.useState<BatchTokenRefreshProgress | null>(null)
   const running = React.useRef(false)
-  const accounts = ids.map(id => findAccount(id)).filter((account): account is AccountRecord => account !== null)
+  const accountList = allAccounts()
+  const accounts = React.useMemo(
+    () => ids.map(id => findAccount(id)).filter((account): account is AccountRecord => account !== null),
+    [ids, accountList],
+  )
   const usageAccounts = accounts.filter(supportsUsage)
   const editingRules = current === 'limiters' && (limiterMode === 'append' || limiterMode === 'replace')
   const needsBalance = editingRules && limiterDraft.some(group => group.conditions.some(condition => condition.metric !== 'tokens' && condition.metric !== 'requests'))
-  const targets = current === 'usageQuery' || needsBalance ? usageAccounts : accounts
-  const skippedAccounts = accounts.filter(account => !targets.includes(account))
+  const targets = current === 'refresh'
+    ? accounts.filter(account => !tokenRefreshSkipReason(account))
+    : current === 'usageQuery' || needsBalance ? usageAccounts : accounts
+  const targetIds = new Set(targets.map(account => account.id))
+  const skippedAccounts = accounts.filter(account => !targetIds.has(account.id))
   const copyOptions = current === 'usageQuery' ? usageAccounts : accounts
   const source = copyOptions.find(account => account.id === sourceId)
   const concHardCap = accounts.reduce(
