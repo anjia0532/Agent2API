@@ -1216,5 +1216,9 @@
   "清理失败": "Falha na limpeza",
   "清理运行时": "Limpar runtime",
   "运行时清理未完成": "A limpeza do runtime não foi concluída",
-  "运行时清理超时，请稍后刷新状态重试": "A limpeza do runtime expirou. Atualize o status e tente novamente mais tarde"
+  "运行时清理超时，请稍后刷新状态重试": "A limpeza do runtime expirou. Atualize o status e tente novamente mais tarde",
+  "剩余 {h} 小时 {m} 分 {s} 秒": "Faltam {h}h {m}m {s}s",
+  "剩余 {m} 分 {s} 秒": "Faltam {m}m {s}s",
+  "剩余 {s} 秒": "Faltam {s}s",
+  "即将恢复": "Recuperando agora"
 }

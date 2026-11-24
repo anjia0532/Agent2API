@@ -1226,5 +1226,9 @@
   "清理失败": "Cleanup failed",
   "清理运行时": "Clean runtime",
   "运行时清理未完成": "Runtime cleanup did not complete",
-  "运行时清理超时，请稍后刷新状态重试": "Runtime cleanup timed out. Refresh the status and try again later"
+  "运行时清理超时，请稍后刷新状态重试": "Runtime cleanup timed out. Refresh the status and try again later",
+  "剩余 {h} 小时 {m} 分 {s} 秒": "{h}h {m}m {s}s left",
+  "剩余 {m} 分 {s} 秒": "{m}m {s}s left",
+  "剩余 {s} 秒": "{s}s left",
+  "即将恢复": "Recovering now"
 }
