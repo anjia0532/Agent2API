@@ -136,3 +136,38 @@ fn duplicate_request_is_counted_once_and_negative_tokens_are_clamped() {
         .unwrap()
         .is_none());
 }
+
+/* ─── 滚动窗口恢复时刻（PR #601） ─── */
+
+/// `(过期时刻, 请求数)` → `rolling_release` 吃的三元组（tokens 固定 0）
+fn request_events(at: &[(i64, i64)]) -> Vec<(i64, i64, i64)> {
+    at.iter().map(|(expire, count)| (*expire, 0, *count)).collect()
+}
+
+#[test]
+fn a_rolling_window_recovers_when_enough_events_slide_out() {
+    let table = request_events(&[(1_000, 5), (2_000, 5), (3_000, 5)]);
+    let hit = |value: f64| value >= 10.0;
+    // 15 次、阈值 10：一条滑出后剩 10（仍命中），第二条滑出后剩 5 才放行
+    assert_eq!(2_000, rolling_release(&table, 15, false, hit));
+    // 阈值 15：第一条滑出就放行
+    assert_eq!(1_000, rolling_release(&table, 15, false, |value| value >= 15.0));
+    // 阈值 1：要等窗口整段滑空
+    assert_eq!(3_000, rolling_release(&table, 15, false, |value| value >= 1.0));
+}
+
+#[test]
+fn an_unhit_or_empty_window_has_no_recovery_moment() {
+    assert_eq!(0, rolling_release(&[], 0, false, |_| true));
+    // 当前读数本就不命中：没有「恢复时刻」可言，返回 0 让前端不画倒计时
+    assert_eq!(0, rolling_release(&request_events(&[(1_000, 1)]), 1, false, |value| value >= 5.0));
+}
+
+#[test]
+fn tokens_use_their_own_column() {
+    let table = vec![(1_000i64, 400i64, 3i64), (2_000, 400, 3)];
+    // 阈值 5：按 tokens 扣是 800 → 400 → 0，要等两条都滑出；
+    // 若错用 requests 列（6 → 3）则第一条滑出就低于 5、返回 1000，
+    // 所以 2000 这个预期同时钉住了「读的是 tokens 列」。
+    assert_eq!(2_000, rolling_release(&table, 800, true, |value| value >= 5.0));
+}
