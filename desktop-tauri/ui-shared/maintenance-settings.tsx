@@ -11,6 +11,15 @@ type Draft = {
   autoUpdate?: boolean
 }
 
+/** 维护记录保留策略的合法范围（与后端 `/api/retention` 的校验同一套数字） */
+const RETENTION_MIN_DAYS = 1
+const RETENTION_MAX_DAYS = 99_999
+const RETENTION_MIN_COUNT = 1
+const RETENTION_MAX_COUNT = 100_000
+
+/** 两个保留值在编辑期间只改本地文案，保存时才整体校验并提交 */
+type RetentionDraft = { days: string; count: string }
+
 function settingSummary(id: MaintenanceTaskId): string {
   switch (id) {
     case 'credentialMaintenance': return t('只刷新过期或即将过期的账号凭证')
@@ -21,9 +30,12 @@ function settingSummary(id: MaintenanceTaskId): string {
   }
 }
 
-export function MaintenanceSettings({ tasks, api, onClose, onSaved }: {
+export function MaintenanceSettings({ tasks, api, retentionDays, maxRecords, onClose, onSaved }: {
   tasks: MaintenanceTask[]
   api: MaintenanceApi
+  /** 维护记录当前的保留天数与条数上限（来自概览接口） */
+  retentionDays: number
+  maxRecords: number
   onClose(): void
   onSaved(): void
 }) {
@@ -33,6 +45,7 @@ export function MaintenanceSettings({ tasks, api, onClose, onSaved }: {
     checkMode: task.checkMode,
     autoUpdate: task.autoUpdate,
   }])))
+  const [retention, setRetention] = React.useState<RetentionDraft>(() => ({ days: String(retentionDays), count: String(maxRecords) }))
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState('')
   const saving = React.useRef(false)
@@ -51,6 +64,16 @@ export function MaintenanceSettings({ tasks, api, onClose, onSaved }: {
         setError(t('{name}间隔必须是 {min}–{max} 分钟的整数', { name: maintenanceLabel(task.id), min: task.min, max: task.max }))
         return
       }
+    }
+    const days = retention.days.trim()
+    const count = retention.count.trim()
+    if (!/^\d+$/.test(days) || Number(days) < RETENTION_MIN_DAYS || Number(days) > RETENTION_MAX_DAYS) {
+      setError(t('维护记录保留天数必须是 {min}–{max} 的整数', { min: RETENTION_MIN_DAYS, max: RETENTION_MAX_DAYS }))
+      return
+    }
+    if (!/^\d+$/.test(count) || Number(count) < RETENTION_MIN_COUNT || Number(count) > RETENTION_MAX_COUNT) {
+      setError(t('维护记录保留上限必须是 {min}–{max} 的整数', { min: RETENTION_MIN_COUNT, max: RETENTION_MAX_COUNT }))
+      return
     }
     saving.current = true
     setBusy(true)
@@ -78,6 +101,14 @@ export function MaintenanceSettings({ tasks, api, onClose, onSaved }: {
         const result = await api.save(task.id, { enabled: draft.enabled, interval })
         if (result.saved === false) throw new Error(t('维护设置未能保存到数据库，请检查磁盘空间和权限'))
         unsaved.current.delete(task.id)
+      }
+      if (Number(days) !== retentionDays || Number(count) !== maxRecords) {
+        // 键名与 `/api/retention` 的校验键完全一致：别的名字会被后端当未知键
+        // 静默忽略，`updated` 为假时不落库，表现为「保存无效」
+        await api.saveStorage({
+          maintenanceRecordRetentionDays: Number(days),
+          maintenanceRecordMaxCount: Number(count),
+        })
       }
       onSaved()
       onClose()
@@ -148,6 +179,28 @@ export function MaintenanceSettings({ tasks, api, onClose, onSaved }: {
                 )}
               </div>
             })}
+            <div className='maintenance-setting maintenance-divided'>
+              <div className='maintenance-setting-heading'>
+                <div>
+                  <h3>{t('维护记录')}</h3>
+                  <p>{t('执行结果的保留天数与条数上限，超出后清理最旧的记录；保存后立即按新值清理')}</p>
+                </div>
+              </div>
+              <div className='flex flex-wrap gap-3'>
+                <Field className='w-[220px]'>
+                  <FieldLabel>{t('维护记录保留天数')}</FieldLabel>
+                  <Input type='number' inputMode='numeric' min={RETENTION_MIN_DAYS} max={RETENTION_MAX_DAYS} step={1} disabled={busy}
+                    value={retention.days} onChange={event => setRetention(previous => ({ ...previous, days: event.target.value }))} />
+                  <FieldDescription>{t('可填 {min}–{max} 天', { min: RETENTION_MIN_DAYS, max: RETENTION_MAX_DAYS })}</FieldDescription>
+                </Field>
+                <Field className='w-[220px]'>
+                  <FieldLabel>{t('维护记录保留上限')}</FieldLabel>
+                  <Input type='number' inputMode='numeric' min={RETENTION_MIN_COUNT} max={RETENTION_MAX_COUNT} step={1} disabled={busy}
+                    value={retention.count} onChange={event => setRetention(previous => ({ ...previous, count: event.target.value }))} />
+                  <FieldDescription>{t('可填 {min}–{max} 条', { min: RETENTION_MIN_COUNT, max: RETENTION_MAX_COUNT })}</FieldDescription>
+                </Field>
+              </div>
+            </div>
           </div>
           <p className='maintenance-muted'>{t('关闭自动维护不影响手动执行，也不影响对话请求所需的按需续期。')}</p>
         </DialogBody>
