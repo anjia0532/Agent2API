@@ -912,7 +912,10 @@ pub fn shim_js() -> &'static str {
   var stateEmitTimer = null;
   function emitStateSoon() {
     if (stateEmitTimer) return;
-    stateEmitTimer = setTimeout(function () {
+    // 回调必须是 async：这段脚本以经典 <script> 内联注入（不是模块），
+    // 顶层 await 会让整段解析失败、window.workbuddyDesktop 永不存在，
+    // 所有岛都报「后端桥不可用」。
+    stateEmitTimer = setTimeout(async function () {
       stateEmitTimer = null;
       if (window.wbApp && window.wbApp.currentPage === 'accounts') return;
       try {
