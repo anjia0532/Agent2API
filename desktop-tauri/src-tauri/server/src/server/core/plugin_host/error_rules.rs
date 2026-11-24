@@ -153,6 +153,9 @@ fn parse_provider(provider: &str, item: &Value) -> DeclaredErrorPolicy {
                     model,
                     enabled: entry.enabled,
                     action,
+                    // 插件声明的规则不允许开启「提交不确定重发」：重复计费风险只能由
+                    // 用户在全局规则里显式接受，不能由插件替用户决定。
+                    retry_unconfirmed: false,
                     cooldown: entry.cooldown,
                     fallback_seconds,
                     exponential: entry.exponential,

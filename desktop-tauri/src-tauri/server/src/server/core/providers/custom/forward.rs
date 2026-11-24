@@ -8,6 +8,8 @@ use crate::server::core::protocol::native::WireProtocol;
 
 mod native;
 mod errors;
+mod replay;
+mod send;
 mod translate;
 use translate::ProtocolTranslateStream;
 
@@ -20,7 +22,7 @@ use crate::server::core::protocol::{anthropic_outbound, responses_outbound};
 use crate::server::core::proxies::ResolvedProxy;
 use crate::server::core::providers::custom::emulation;
 use crate::server::core::upstream::connections::ConnectionGuard;
-use crate::server::core::upstream::request::{read_upstream_error, send_chat_request, TransportRequest};
+use crate::server::core::upstream::request::{read_upstream_error, TransportRequest};
 // `FramePolicy::with_rewrite(...)`：自定义家只带 model 回写，保活换行的丢弃
 // 保持关闭 —— 那一项的依据是 WorkBuddy / AutoClaw 两条上游的实测，不能替
 // 用户自配的上游猜。
@@ -244,15 +246,13 @@ pub(crate) async fn forward(
         // 对它没有意义（甚至可能被当成异常），一律走默认的 rustls 栈
         tls_profile: crate::server::core::tls_profile::TlsProfile::Off,
     };
-    let response = send_chat_request(&transport)
-        .await
-        .map_err(|error| error.to_gateway_error())?;
+    let response = send::send_or_cancel(&transport, telemetry, replay::ordinary_inference(&outbound)).await?;
 
     // ── 响应：2xx 打包 outcome；非 2xx 分类（见模块头）────────────────
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         let headers = response.headers().clone();
-        let detail = read_upstream_error(response, telemetry.capture().as_deref()).await;
+        let detail = read_upstream_error(response.into(), telemetry.capture().as_deref()).await;
         return Err(errors::from_detail(status, &detail, &headers));
     }
 
@@ -261,7 +261,7 @@ pub(crate) async fn forward(
         Ok(ForwardOutcome::Stream {
             status,
             stream: Box::new(ForwardStream::new(
-                response,
+                response.into(),
                 slot.take(),
                 connections.handoff(),
                 telemetry.clone(),
@@ -272,7 +272,7 @@ pub(crate) async fn forward(
         // 非流式：聚合内部同样按 `rewrite` 回写 body 的 model 字段；
         // 凭证留在调用方栈帧，随本函数返回析构（与无状态路径同）
         let aggregated = crate::server::core::upstream::aggregate::aggregate_sse_completion(
-            response,
+            response.into(),
             telemetry.clone(),
             FramePolicy::with_rewrite(rewrite),
         )
@@ -562,6 +562,7 @@ async fn forward_translated(
     if let Some(capture) = telemetry.capture() {
         capture.reset_request(&url, provider_id, &headers, &payload);
     }
+    let ordinary_inference = replay::ordinary_inference(body) && replay::ordinary_inference(&payload);
     let payload = serde_json::to_string(&payload)
         .map_err(|error| GatewayError::with_status(500, format!("请求体序列化失败: {error}")))?;
 
@@ -584,9 +585,7 @@ async fn forward_translated(
         // 同上：自定义家不套指纹档，一律走默认的 rustls 栈
         tls_profile: crate::server::core::tls_profile::TlsProfile::Off,
     };
-    let response = send_chat_request(&transport)
-        .await
-        .map_err(|error| error.to_gateway_error())?;
+    let response = send::send_or_cancel(&transport, telemetry, ordinary_inference).await?;
 
     // ── 响应：2xx 打包 outcome；非 2xx 分类（与 chat 分支同一套）──────
     // 两种协议的错误体形状不同（responses 是 {error:{message}}、anthropic
@@ -595,7 +594,7 @@ async fn forward_translated(
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         let headers = response.headers().clone();
-        let detail = read_upstream_error(response, telemetry.capture().as_deref()).await;
+        let detail = read_upstream_error(response.into(), telemetry.capture().as_deref()).await;
         return Err(errors::from_detail(status, &detail, &headers));
     }
 
@@ -603,7 +602,7 @@ async fn forward_translated(
     // 流式进 ForwardStream（reasoning 合并 / usage 提取 / model 回写），
     // 非流式进聚合器 —— 槽位与连接计数的移交时序与 chat 分支逐字同构
     let translated =
-        Box::pin(ProtocolTranslateStream::new(kind, &wire_model, response, telemetry));
+        Box::pin(ProtocolTranslateStream::new(kind, &wire_model, response.into(), telemetry));
     if stream {
         Ok(ForwardOutcome::Stream {
             status,

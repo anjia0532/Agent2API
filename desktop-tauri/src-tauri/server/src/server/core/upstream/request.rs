@@ -124,6 +124,16 @@ pub struct UpstreamBody {
     stream: BoxStream<'static, Result<Bytes, std::io::Error>>,
 }
 
+/// 只打印状态与响应头；字节流不可复制，也不该在断言失败时被消费。
+impl std::fmt::Debug for UpstreamBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamBody")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .finish_non_exhaustive()
+    }
+}
+
 impl UpstreamBody {
     /// 上游 HTTP 状态码（`http` crate 的类型，两条栈共用同一个 crate 版本）。
     pub fn status(&self) -> reqwest::StatusCode {

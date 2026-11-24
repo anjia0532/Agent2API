@@ -4,6 +4,7 @@ export type CooldownMode = 'upstream' | 'fixed' | 'protection' | 'deprioritize' 
 export type CooldownScope = 'auto' | 'model' | 'account' | 'provider'
 export type ErrorRule = {
   id: string; name: string; kind: ErrorKind; statuses: number[]; code: string; provider: string; model: string; enabled: boolean
+  retryUnconfirmed?: boolean
   action: ErrorAction; cooldown: CooldownMode; fallbackSeconds: number; exponential: boolean; fallbackCapSeconds: number; scope: CooldownScope
 }
 export type PluginErrorRule = ErrorRule & {
@@ -24,7 +25,8 @@ export type ErrorPolicyView = {
 }
 export type ErrorPolicyApi = { load(): Promise<ErrorPolicyView>; save(payload: { settings: ErrorSettings; revision: string }): Promise<ErrorPolicyView> }
 export type ErrorPolicyRecord = { ruleId?: string; ruleName?: string; source?: 'override' | 'plugin' | 'global'; kind?: ErrorKind; action?: ErrorAction; scope?: CooldownScope;
-  cooldownMode?: CooldownMode; resetAt?: number | null; timeSource?: 'upstream' | 'fallback' | 'sink' | 'none'; exception?: boolean; reason?: string }
+  cooldownMode?: CooldownMode; resetAt?: number | null; timeSource?: 'upstream' | 'fallback' | 'sink' | 'none'; exception?: boolean; reason?: string
+  configuredAction?: ErrorAction; unconfirmedReplay?: boolean }
 export type ErrorTranslate = (key: string, variables?: Record<string, string | number>) => string
 export const ERROR_POLICY_CHANGED = 'wb:routing-errors-changed'
 

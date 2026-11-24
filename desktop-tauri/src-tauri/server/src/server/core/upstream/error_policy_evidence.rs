@@ -166,6 +166,7 @@ pub(super) fn hard_stop(status: u16, code: &str, codes: &[String]) -> bool {
                     | "native_helper_not_authorized"
                     | "native_helper_unavailable"
                     | "request_replay_blocked"
+                    | "permission_denied"
                     | "web_tools_invalid_request"
                     | "gateway_capability_missing"
                     | "aborted"
