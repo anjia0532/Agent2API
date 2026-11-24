@@ -7,7 +7,7 @@ import { getStore, subscribe, togglePick, snapshot, groupSortRules } from './acc
 import { usageRowOf } from './accounts-usage-cache'
 import { tokenUsageOf } from './accounts-usage'
 import { statesOf } from './accounts-limiter-model'
-import { clearLimits } from './accounts-data'
+import { clearBreaker, clearLimits } from './accounts-data'
 import { activeGroupSortRules } from './accounts-group-settings'
 import { useDisplayClock } from '../../../ui-shared/use-display-clock'
 import {
@@ -49,7 +49,7 @@ export const AccountTableRow = React.memo(function AccountTableRow({ account, ra
       case 'proxy': return <ProxyCell account={account} />
       case 'connections': return <ConnectionsCell account={account} />
       case 'status': return <StatusCell account={account} />
-      case 'limits': return <LimitsCell account={account} onClear={model => void clearLimits(account.id, model)} />
+      case 'limits': return <LimitsCell account={account} onClear={model => void clearLimits(account.id, model)} onClearBreaker={() => void clearBreaker(account.id)} />
       case 'expiry': return <ExpiryCell account={account} />
       case 'usage': return <UsageCell account={account} />
       case 'actions': return <ActionsCell account={account} atFront={position <= 1} />

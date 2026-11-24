@@ -10,11 +10,11 @@ pub fn list(state: &ServerState, query: &str) -> Response {
             snapshot["accountFeatures"] = super::session::account_features();
             snapshot["providerIcons"] = crate::server::core::plugin_host::provider_icons();
             snapshot["desktopLaunch"] = crate::server::core::plugin_host::wasm::desktop_launch::summaries();
-            ok_json(snapshot)
+            ok_json(super::accounts::with_breaker(snapshot, state))
         });
     }
     let Some(size) = query_param(query, "limit") else {
-        return ok_json(state.store().list_visible_accounts());
+        return ok_json(super::accounts::with_breaker(state.store().list_visible_accounts(), state));
     };
     let Ok(size) = size.parse::<usize>() else { return management_error(400, "每页账号数量无效"); };
     if !(1..=200).contains(&size) { return management_error(400, "每页账号数量必须是 1~200"); }
@@ -29,7 +29,10 @@ pub fn list(state: &ServerState, query: &str) -> Response {
         limit: query_param(query, "limitState").unwrap_or_default(),
         ..Default::default()
     };
-    crate::server::core::blocking::in_place(|| ok_json(accounts_list::page(state.store(), &filter, false)))
+    crate::server::core::blocking::in_place(|| {
+        let page = accounts_list::page(state.store(), &filter, false);
+        ok_json(super::accounts::with_breaker(page, state))
+    })
 }
 
 pub fn query(state: &ServerState, body: &Bytes, ids_only: bool) -> Response {

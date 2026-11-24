@@ -51,6 +51,8 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
     let index_only = query.get("accounts").is_some_and(|value| value == "index");
     let accounts = if index_only { crate::server::core::blocking::in_place(|| crate::server::core::accounts_list::summary(state.store())) }
         else { state.store().list_visible_accounts() };
+    // 账号页「熔断」徽章：与 /api/accounts 同一出口口径（breakerOpenUntil）。
+    let accounts = super::accounts::with_breaker(accounts, &state);
     let route_accounts = if index_only {
         let cached = state.store().routing_snapshot();
         cached.accounts.iter().filter(|account| crate::server::core::account_store::store_view::account_visible(

@@ -395,6 +395,9 @@ const BRIDGE_JS: &str = r#"
     clearRateLimits: (id, model, includeProvider) =>
       call('POST', '/api/accounts/' + encodeURIComponent(id) + '/rate-limits/clear',
         model ? { model } : { includeProvider: includeProvider === true }),
+    // 清除账号级熔断（账号页「熔断 ×」）：运行时状态，不动账号记录。
+    clearBreaker: id =>
+      call('POST', '/api/accounts/' + encodeURIComponent(id) + '/breaker/clear', {}),
     // ── 账号路由（策略 / 粘性 / 退避 / 垫底 / 熔断 + 队列可见化）──
     getRoutingErrors: () => call('GET', '/api/routing/errors'),
     saveRoutingErrors: payload => call('PUT', '/api/routing/errors', payload),

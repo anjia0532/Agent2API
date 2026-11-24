@@ -68,6 +68,32 @@ use crate::server::http::{ok_json, parse_body, query_param};
 use crate::server::logging;
 use crate::server::ServerState;
 
+/// 给账号列表附上熔断状态（账号页「熔断」徽章）。
+///
+/// 熔断状态在 `RouteState` 的运行时表里，不在账号库；所以统一在列表出口注入。
+/// `/api/session` 与 `/api/accounts` 共用这一处口径，字段名固定为
+/// `breakerOpenUntil`（毫秒时间戳，0 = 当前未熔断）。
+pub(super) fn with_breaker(mut list: Value, state: &ServerState) -> Value {
+    let now = logging::now_ms();
+    // 出口有两种形态：裸数组（`list_visible_accounts`）与带 `accounts` 的对象
+    // （分页 / 首屏 summary）。两种都要注，否则「账号页显示熔断、首屏不显示」。
+    let accounts = if let Some(array) = list.as_array_mut() {
+        array
+    } else if let Some(array) = list.get_mut("accounts").and_then(Value::as_array_mut) {
+        array
+    } else {
+        return list;
+    };
+    for account in accounts {
+        let Some(id) = account.get("id").and_then(Value::as_str) else { continue };
+        let open_until = state.upstream().breaker_open_until(id, now).unwrap_or(0);
+        if let Some(object) = account.as_object_mut() {
+            object.insert("breakerOpenUntil".into(), open_until.into());
+        }
+    }
+    list
+}
+
 /// 账号存储错误 → 管理信封（打日志 + 原状态码）。
 ///
 /// 可见性是 `pub(super)`：`api::session` 的 Loomy 验证码登录要落账号
@@ -459,6 +485,12 @@ pub async fn dispatch(
             let id = decode_segment(id);
             if !id.is_empty() {
                 return clear_rate_limits(&state, &id, body);
+            }
+        }
+        if let Some(id) = rest.strip_suffix("/breaker/clear") {
+            let id = decode_segment(id);
+            if !id.is_empty() {
+                return clear_breaker(&state, &id);
             }
         }
         // ZCode「限时套餐」：探测（只读、不要验证码）与领取（要验证码）。
@@ -1661,6 +1693,23 @@ pub async fn move_account(state: &ServerState, id: &str, body: &Bytes) -> Respon
         }
         Err(error) => store_error(error),
     }
+}
+
+// ─── POST /api/accounts/{id}/breaker/clear ─────────────────────
+
+/// 手动清除某账号的熔断状态（账号页「熔断 ×」）。
+///
+/// 熔断是运行时状态，不在账号库里：这里只删 `RouteState` 的那一条，
+/// 失败计数与半开计数一并归零。返回 `{cleared: 是否确实删掉了}`。
+pub fn clear_breaker(state: &ServerState, id: &str) -> Response {
+    if id.is_empty() {
+        return management_error(400, "缺少账号 id");
+    }
+    let cleared = state.upstream().breaker_clear(id);
+    if cleared {
+        logging::log("[Upstream]", &format!("账号 {id} 的熔断状态已手动清除"));
+    }
+    ok_json(json!({ "cleared": cleared }))
 }
 
 // ─── POST /api/accounts/{id}/rate-limits/clear ─────────────────
