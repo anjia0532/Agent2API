@@ -336,6 +336,29 @@ fn direct_switch_status(status: i64) -> bool {
         .unwrap_or(false)
 }
 
+/// 402（Payment Required / 积分不足）统一归一为**账号级额度耗尽**。
+///
+/// 与 429 同一处置：标记该账号×模型的冷却，然后换下一个候选。不能只依赖
+/// 「指定错误码直接换号」名单 —— 名单是用户可清空的；清空后 strict/stateful
+/// 的早退门会把 402 当普通 Fatal 直接收尾，连当前请求都不换号。而 402 本身
+/// 也没有像 429 那样落 `rateLimits` 冷却，下一条请求还会再选它。
+///
+/// 适配器已经声明 QuotaLimited / TokenExpired / ContentBlocked 的，保持原分类。
+fn credit_exhausted(status: u16, class: UpstreamErrorClass) -> UpstreamErrorClass {
+    if status != 402 {
+        return class;
+    }
+    match class {
+        UpstreamErrorClass::Fatal { message, upstream_code, .. } => UpstreamErrorClass::QuotaLimited {
+            status: 402,
+            message,
+            upstream_code,
+            reset_at: None,
+        },
+        other => other,
+    }
+}
+
 /// 瞬时 HTTP 错误的统一退避建议（设置页「请求重试」的全局兜底）。
 ///
 /// `remaining` 是原地重发**还剩几次**（见 [`RetryBudget`] 的说明）；

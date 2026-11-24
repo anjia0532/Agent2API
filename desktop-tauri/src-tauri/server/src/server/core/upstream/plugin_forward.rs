@@ -48,7 +48,9 @@ pub(super) async fn forward(
         if policy.suspend_account && !account.is_empty() {
             super::error_policy_finish::persist_account_action(store, account, true, None, &policy.reason);
         }
-        if blocked_or_started || decision.hard_stop {
+        // 402（积分不足）不在本插件循环里原地重发：外层会按账号级额度耗尽
+        // 标记该账号×模型的冷却并换下一个候选，这里的重发只会白等一个间隔。
+        if blocked_or_started || decision.hard_stop || status == 402 {
             if decision.hard_stop && !account.is_empty() {
                 super::error_policy_finish::persist_account_action(
                     store,
