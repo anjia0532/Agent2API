@@ -185,11 +185,11 @@ fn egress_key(proxy: Option<&ResolvedProxy>, timeouts: &TimeoutSettings) -> Stri
 /// Client 会被另一档复用 —— 于是要么 WorkBuddy 的请求悄悄走回 rustls
 /// （指纹失效），要么别家的请求被套上 BoringSSL 指纹（多一层失败面）。
 /// 这正是「同一出口的两种指纹会串用连接池」的那个 bug，靠键里加一维避免。
-fn profile_suffix(profile: TlsProfile) -> &'static str {
+fn profile_suffix(profile: TlsProfile) -> String {
     match profile {
-        TlsProfile::Off => "",
+        TlsProfile::Off => String::new(),
         // 非 Off 档位都带 `|t<name>` 前缀；name() 的返回值是稳定字面量
-        TlsProfile::WorkBuddyOfficial => "|tworkbuddy-official",
+        other => format!("|t{}", other.name()),
     }
 }
 
@@ -613,8 +613,7 @@ fn build_fingerprinted_client(
     timeouts: &TimeoutSettings,
     profile: TlsProfile,
 ) -> Result<wreq::Client, String> {
-    let build = |options: Option<wreq::tls::TlsOptions>| -> Result<wreq::Client, String> {
-        let mut builder = fingerprinted_builder(timeouts).tls_options(options);
+    let finish = |mut builder: wreq::ClientBuilder| -> Result<wreq::Client, String> {
         match proxy {
             // 显式关闭系统代理探测：与 reqwest 那边同一条口径（直连就是直连）
             None => builder = builder.no_proxy(),
@@ -623,6 +622,17 @@ fn build_fingerprinted_client(
         builder
             .build()
             .map_err(|error| format!("创建指纹出网客户端失败: {error}"))
+    };
+    // ── Chrome 系：整套预设，没有「两级降级」那一说 ────────────────
+    // 预设把 TLS（套件 / 扩展 / 曲线 / ALPN）与 h2（SETTINGS / 伪头顺序）
+    // 一起对齐，`Client::build()` 不会因为某个配置串拼错而失败 —— 失败只可能
+    // 来自代理安装，`finish` 已经把它报上去了。
+    if let TlsProfile::Chrome(major) = profile {
+        let emulation = crate::server::core::tls_profile::chrome_profile(major);
+        return finish(fingerprinted_builder(timeouts).emulation(emulation));
+    }
+    let build = |options: Option<wreq::tls::TlsOptions>| -> Result<wreq::Client, String> {
+        finish(fingerprinted_builder(timeouts).tls_options(options))
     };
     match build(profile.tls_options()) {
         Ok(client) => Ok(client),

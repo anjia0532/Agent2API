@@ -227,15 +227,27 @@ const setModelEnabledTool: AssistantTool = {
     },
     required: ['items'],
   },
-  run: async (args, context) => runToolBatch(rows(args.items), context, async item => {
-    const provider = str(item.provider)
-    const id = str(item.id)
-    const enabled = bool(item.enabled)
-    if (!provider || !id || enabled === undefined) throw new Error(t('参数不完整（需要 provider / id / enabled）'))
-    if (isCustomModelProvider(provider)) await setCustomBinding(provider, id, id, enabled, context)
-    else await setModelEnabled({ provider, id, enabled })
-    return `${enabled ? '启用' : '禁用'} ${provider}/${id}`
-  }, t),
+  run: async (args, context) => {
+    // 允许用映射名（对外名）定位模型：先按上游 ID 精确匹配，匹配不到再按映射表解析。
+    const view = await readModels()
+    const resolve = (provider: string, idOrAlias: string) => {
+      const direct = view.models.some(row => str(row.provider) === provider && str(row.id) === idOrAlias)
+      if (direct) return { provider, id: idOrAlias }
+      const mapped = view.mappings.find(row => str(row.alias) === idOrAlias
+        && (!provider || str(row.provider) === provider))
+      return mapped ? { provider: str(mapped.provider), id: str(mapped.target) } : { provider, id: idOrAlias }
+    }
+    return runToolBatch(rows(args.items), context, async item => {
+      const provider = str(item.provider)
+      const raw = str(item.id)
+      const enabled = bool(item.enabled)
+      if (!provider || !raw || enabled === undefined) throw new Error(t('参数不完整（需要 provider / id / enabled）'))
+      const { provider: targetProvider, id } = resolve(provider, raw)
+      if (isCustomModelProvider(targetProvider)) await setCustomBinding(targetProvider, id, id, enabled, context)
+      else await setModelEnabled({ provider: targetProvider, id, enabled })
+      return `${enabled ? t('启用') : t('禁用')} ${targetProvider}/${id}`
+    }, t)
+  },
 }
 
 /** 4 · 设置模型映射 ID（改动） */
@@ -243,7 +255,7 @@ const setModelMapping: AssistantTool = {
   id: 'set_model_mapping',
   label: t('设置模型映射 ID'),
   kind: 'write',
-  desc: '给模型新增或删除映射名（对外名）。同一对外名可以在多个提供商各挂一条：下游用同一个名字请求，网关按账号优先级主备切换；也可以给不同家的同名模型各加前缀来精确指定某一家。一次可以改多条。删掉的映射名只是不再对外可用，不删任何模型。',
+  desc: '给模型新增或删除映射名（对外名）。同一对外名可以在多个提供商各挂一条：下游用同一个名字请求，网关按账号优先级主备切换；也可以给不同家的同名模型各加前缀来精确指定某一家。一次可以改多条。删掉的映射名只是不再对外可用，不删任何模型。`action=add` 且 `disableSource=true` 时同时禁用上游原名，做到「只保留新映射名」。',
   params: {
     type: 'object',
     properties: {
@@ -257,6 +269,7 @@ const setModelMapping: AssistantTool = {
             id: { type: 'string', description: '上游模型 ID' },
             alias: { type: 'string', description: '要新增 / 删除的映射名（对外名）' },
             action: { type: 'string', enum: ['add', 'remove'], description: 'add = 新增，remove = 删除' },
+            disableSource: { type: 'boolean', description: '仅 add 有效：同时禁用上游原名' },
           },
           required: ['provider', 'id', 'alias', 'action'],
         },
@@ -275,6 +288,11 @@ const setModelMapping: AssistantTool = {
       else await setCustomBinding(provider, alias, target, true, context)
     } else {
       await apiCall(`/api/models/mappings${action === 'remove' ? '/remove' : ''}`, { method: 'POST', body: { provider, target, alias } })
+    }
+    if (action === 'add' && bool(item.disableSource) === true) {
+      if (isCustomModelProvider(provider)) await setCustomBinding(provider, target, target, false, context)
+      else await setModelEnabled({ provider, id: target, enabled: false })
+      return t('新增 {alias} → {provider}/{target}，并禁用原名', { alias, provider, target })
     }
     return `${action === 'remove' ? '删除' : '新增'} ${alias} → ${provider}/${target}`
   }, t),
@@ -535,10 +553,208 @@ const importAccount = createAccountImportTool({
 }, t)
 
 /** 全部工具（顺序 = 设置页清单顺序：只读在前，改动在后，高危最后） */
+/** 自定义路由组：读现状 + 增删成员（手机端只用网关 HTTP 接口，CAS 语义与桌面端一致）。 */
+type RouteMemberRow = { id: string; provider: string; model: string; included: boolean; accounts: string[] }
+type RouteGroupRow = { id: string; name: string; model: string; description: string; strategy: string; sticky: string; members: RouteMemberRow[] }
+type RouteGroupsRow = {
+  groups: Array<{ group: RouteGroupRow; revision: string }>
+  newRevision: string
+  catalog: Array<{ provider: string; model: string; providerLabel: string }>
+}
+
+function routeRows(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item))
+    : []
+}
+
+function routeId(): string {
+  const cryptoApi = globalThis.crypto
+  if (typeof cryptoApi?.randomUUID === 'function') return cryptoApi.randomUUID()
+  const bytes = cryptoApi?.getRandomValues(new Uint8Array(16))
+  return bytes
+    ? `route-${Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')}`
+    : `route-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+}
+
+async function readRouteGroups(): Promise<RouteGroupsRow> {
+  const data = await apiCall<Record<string, unknown>>('/api/routing/groups')
+  return {
+    groups: routeRows(data?.groups)
+      .map(entry => ({ group: entry.group as RouteGroupRow, revision: str(entry.revision) }))
+      .filter(entry => Boolean(entry.group) && typeof entry.group.model === 'string'),
+    newRevision: str(data?.newRevision),
+    catalog: routeRows(data?.catalog)
+      .map(item => ({ provider: str(item.provider), providerLabel: str(item.providerLabel), model: str(item.model) }))
+      .filter(item => item.provider && item.model),
+  }
+}
+
+/** 成员参与账号：该提供商下已启用的账号（与桌面端 / 路由页同口径）。 */
+function memberAccountsOf(provider: string, accounts: Account[]): string[] {
+  return accounts
+    .filter(account => (account.provider || '') === provider && account.enabled !== false)
+    .map(account => account.id)
+    .filter(Boolean)
+}
+
+const listRoutingGroups: AssistantTool = {
+  id: 'list_routing_groups',
+  label: t('读取路由组'),
+  kind: 'read',
+  desc: '读取「路由配置 → 自定义路由组」：每个对外模型 ID 由哪几家的哪几个模型组成、每个成员是否参与（included）、参与账号数。要改组之前先调用它拿到当前成员；回答「某个对外模型是谁在扛」也先调它。传 includeCatalog=true 时同时返回可加入的候选（受 keyword 过滤）。',
+  params: {
+    type: 'object',
+    properties: {
+      keyword: { type: 'string', description: '按对外模型 ID / 组名 / 成员模型做子串过滤；不填 = 全部组' },
+      includeCatalog: { type: 'boolean', description: 'true = 同时返回可加入的候选模型（最多 50 条）' },
+    },
+  },
+  run: async args => {
+    const keyword = str(args.keyword, 128).toLowerCase()
+    const includeCatalog = bool(args.includeCatalog) === true
+    const data = await readRouteGroups()
+    const matched = data.groups.filter(entry => {
+      if (!keyword) return true
+      const hay = [entry.group.model, entry.group.name, ...entry.group.members.map(member => `${member.provider} ${member.model}`)]
+        .join(' ').toLowerCase()
+      return hay.includes(keyword)
+    })
+    const payload: Record<string, unknown> = {
+      total: matched.length,
+      groups: matched.slice(0, 50).map(entry => ({
+        model: entry.group.model,
+        name: entry.group.name,
+        strategy: entry.group.strategy,
+        sticky: entry.group.sticky,
+        members: entry.group.members.map(member => ({
+          provider: member.provider, model: member.model, included: member.included, accounts: member.accounts.length,
+        })),
+      })),
+    }
+    if (includeCatalog) {
+      const catalog = data.catalog.filter(item => !keyword
+        || [item.provider, item.providerLabel, item.model].join(' ').toLowerCase().includes(keyword))
+      payload.catalog = {
+        total: catalog.length,
+        items: catalog.slice(0, 50).map(item => ({ provider: item.provider, providerLabel: item.providerLabel, model: item.model })),
+      }
+    }
+    return { text: JSON.stringify(payload), summary: t('{n} 个路由组', { n: matched.length }) }
+  },
+}
+
+const setRoutingMembers: AssistantTool = {
+  id: 'set_routing_members',
+  label: t('增删路由组成员'),
+  kind: 'write',
+  desc: '把模型加入 / 移出某个路由组（对外模型 ID），或把组内成员停用（included=false，保留配置但不再参与转发）。组不存在时默认新建（create=false 可关掉）。只能加入目录里存在的模型；生图模型不能进对话路由组。「停用某家、只保留另一家」用 disable，不要用 remove（remove 会连账号选择一起丢掉）。',
+  params: {
+    type: 'object',
+    properties: {
+      model: { type: 'string', description: '路由组的对外模型 ID' },
+      name: { type: 'string', description: '组不存在时新建用的组名；不填 = 用对外模型 ID' },
+      create: { type: 'boolean', description: '组不存在时是否新建（默认 true）' },
+      items: {
+        type: 'array',
+        description: '要对这个组成员做的改动',
+        items: {
+          type: 'object',
+          properties: {
+            provider: { type: 'string', description: '提供商 id' },
+            model: { type: 'string', description: '成员模型 ID；remove / enable / disable 时可省略（作用于该提供商全部成员）' },
+            action: { type: 'string', enum: ['add', 'remove', 'enable', 'disable'], description: 'add = 加入，remove = 移除，enable / disable = 切换是否参与' },
+          },
+          required: ['provider', 'action'],
+        },
+      },
+    },
+    required: ['model', 'items'],
+  },
+  plan: args => ({
+    lead: t('将更新路由组「{model}」的 {n} 个成员：', { model: str(args.model) || t('（未指定）'), n: routeRows(args.items).length }),
+    table: {
+      head: [t('提供商'), t('模型'), t('操作')],
+      rows: routeRows(args.items).map(item => [str(item.provider), str(item.model) || t('（全部）'), str(item.action)]),
+    },
+    note: t('路由组是整组回写：与其它位置的编辑冲突时自动重读重试一次。停用保留成员与账号选择，移除会一起丢掉。'),
+  }),
+  run: async (args, context) => {
+    checkToolSignal(context)
+    const modelKey = str(args.model, 256).toLowerCase()
+    if (!modelKey) throw new Error(t('参数不完整（需要 model）'))
+    const name = str(args.name, 64) || modelKey
+    const create = bool(args.create) !== false
+    const items = routeRows(args.items)
+    if (!items.length) throw new Error(t('没有提供要修改的成员'))
+    const accounts = await readAccounts()
+
+    const attempt = async (): Promise<ToolResult> => {
+      const data = await readRouteGroups()
+      const entry = data.groups.find(item => item.group.model.toLowerCase() === modelKey)
+      if (!entry && !create) throw new Error(t('没有找到对外模型「{model}」的路由组；要新建请把 create 设为 true', { model: modelKey }))
+      const group: RouteGroupRow = entry
+        ? (JSON.parse(JSON.stringify(entry.group)) as RouteGroupRow)
+        : { id: routeId(), name, model: modelKey, description: '', strategy: 'order', sticky: 'auto', members: [] }
+      const catalog = new Set(data.catalog.map(item => `${item.provider}\u0000${item.model.toLowerCase()}`))
+      const result = await runToolBatch(items, context, async item => {
+        const provider = str(item.provider, 256)
+        const action = str(item.action, 16)
+        const memberModel = str(item.model, 256)
+        if (!provider || !['add', 'remove', 'enable', 'disable'].includes(action)) throw new Error(t('参数不完整（需要 provider / action）'))
+        const match = (model: string) => group.members.find(member =>
+          member.provider === provider && member.model.toLowerCase() === model.toLowerCase())
+        if (action === 'add') {
+          if (!memberModel) throw new Error(t('加入成员需要同时给出 provider 与 model'))
+          if (!catalog.has(`${provider}\u0000${memberModel.toLowerCase()}`)) {
+            throw new Error(t('提供商「{provider}」下找不到模型「{model}」，请先用 list_routing_groups 确认', { provider, model: memberModel }))
+          }
+          const existing = match(memberModel)
+          if (existing) { existing.included = true; return t('已在组里，改为参与：{provider}/{model}', { provider, model: memberModel }) }
+          group.members.push({ id: routeId(), provider, model: memberModel, included: true, accounts: memberAccountsOf(provider, accounts) })
+          return t('加入：{provider}/{model}', { provider, model: memberModel })
+        }
+        const targets = memberModel
+          ? [match(memberModel)].filter(Boolean) as RouteMemberRow[]
+          : group.members.filter(member => member.provider === provider)
+        if (!targets.length) throw new Error(t('组里没有「{provider}」的成员', { provider }))
+        if (action === 'remove') {
+          for (const target of targets) group.members = group.members.filter(member => member !== target)
+          return t('移除 {n} 个成员', { n: targets.length })
+        }
+        for (const target of targets) {
+          target.included = action === 'enable'
+          if (action === 'enable' && !target.accounts.length) target.accounts = memberAccountsOf(provider, accounts)
+        }
+        return t('{n} 个成员已{state}', { n: targets.length, state: action === 'enable' ? t('启用') : t('停用') })
+      }, t)
+      if (!group.members.some(member => member.included)) {
+        throw new Error(t('改完之后没有任何参与的成员，网关会拒绝保存'))
+      }
+      checkToolSignal(context)
+      await apiCall('/api/routing/groups', { method: 'PUT', body: { id: group.id, group, revision: entry?.revision ?? data.newRevision } })
+      const included = group.members.filter(member => member.included).length
+      return {
+        text: JSON.stringify({ ok: true, created: !entry, model: group.model, members: group.members, result: result.text }),
+        summary: t('{name}：{included}/{n} 个成员参与', { name: group.name, included, n: group.members.length }),
+      }
+    }
+
+    try {
+      return await attempt()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (!message.includes('已在其他位置修改')) throw error
+      return await attempt()
+    }
+  },
+}
+
 export const ASSISTANT_TOOLS: AssistantTool[] = [
   ...ASSISTANT_READ_TOOLS,
   readAttachment,
   listModels,
+  listRoutingGroups,
   listAccountBalance,
   setModelEnabledTool,
   setModelMapping,
@@ -548,6 +764,7 @@ export const ASSISTANT_TOOLS: AssistantTool[] = [
   setProviderOrder,
   setAccountOrder,
   setAccountEnabledTool,
+  setRoutingMembers,
   importAccount,
 ]
 

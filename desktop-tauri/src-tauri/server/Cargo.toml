@@ -116,6 +116,10 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 #     `tokio-rt` 同样必须显式打开。
 # `auto_sys_proxy` 在 wreq 里默认开启，无需 `system-proxy` feature。
 wreq = { version = "0.16", default-features = false, features = ["json", "stream", "socks", "multipart", "webpki-roots", "tokio-rt"] }
+# 浏览器 / Electron 系的 ClientHello 预设（与 wreq 同作者、同一条 BoringSSL 栈）。
+# 给定 Chrome 主版本即可对齐密码套件、扩展顺序、曲线、ALPN 与 h2 设置 —— 只有
+# WorkBuddy 那种「必须逐项标定官方 Node 客户端」的场景才手写 TlsOptions。
+wreq-util = { version = "0.2", default-features = false, features = ["emulation", "tokio-rt"] }
 # 只读 Clash Verge 配置，不管理或运行代理内核。
 serde_yaml = "0.9"
 # DSH 的 Cordis 配置含序列、注释和 !!js 标签，编辑时保留未触及的语法树。

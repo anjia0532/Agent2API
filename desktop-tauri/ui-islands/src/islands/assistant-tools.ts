@@ -25,6 +25,7 @@ import { t } from '../i18n'
 import { modelOptionsFrom, type ModelOption } from './assistant-models'
 import { ASSISTANT_READ_META, ASSISTANT_READ_TOOLS } from './assistant-read-tools'
 import { ASSISTANT_ACCOUNT_TOOLS } from './assistant-account-tools'
+import { ASSISTANT_ROUTING_TOOLS } from './assistant-routing-tools'
 import { createBalanceTool } from '../../../ui-shared/assistant-read-balance'
 import { ASSISTANT_IMAGE_TOOLS, ASSISTANT_IMAGE_META } from './assistant-image-tools'
 import type { ImageAsset, ImageToolContext } from '../../../ui-shared/assistant-image-tools'
@@ -454,7 +455,7 @@ const setModelEnabled: AssistantTool = {
   id: 'set_model_enabled',
   label: t('启用 / 禁用模型'),
   kind: 'write',
-  desc: '开启或关闭某几个模型在网关上的可用性（粒度是「提供商 × 模型」）。禁用后下游请求不再路由到它。一次可以改多个。内置家与自定义提供商（custom- 前缀）都支持。',
+  desc: '开启或关闭某几个模型在网关上的可用性（粒度是「提供商 × 模型」）。禁用后下游请求不再路由到它。一次可以改多个。内置家与自定义提供商（custom- 前缀）都支持。\n\n`id` 可以填**上游模型 ID**，也可以填**映射名**（对外名）：填映射名时会按映射表解析到目标模型（`list_models` 里每条模型都有 aliases 字段）。例如停用「只保留新名字」里的旧名字 `sn-deepseek-v4-1-flash-1017`，直接把它当 id 传即可。',
   params: {
     type: 'object',
     properties: {
@@ -465,7 +466,7 @@ const setModelEnabled: AssistantTool = {
           type: 'object',
           properties: {
             provider: { type: 'string', description: '提供商 id' },
-            id: { type: 'string', description: '模型 ID' },
+            id: { type: 'string', description: '模型 ID 或映射名（对外名）' },
             enabled: { type: 'boolean', description: 'true = 启用，false = 禁用' },
           },
           required: ['provider', 'id', 'enabled'],
@@ -491,18 +492,30 @@ const setModelEnabled: AssistantTool = {
   },
   run: async (args, context) => {
     const api = bridge()
+    // 允许用映射名（对外名）定位模型：用户说的「把 sn-xxx 关掉」里的名字可能是
+    // 上游 ID，也可能是他刚起的映射名 —— 两种都认，先按上游 ID 精确匹配，
+    // 匹配不到再按映射表解析到目标模型。
+    const view = await readModels()
+    const resolve = (provider: string, idOrAlias: string) => {
+      const direct = view.models.some(row => str(row.provider) === provider && str(row.id) === idOrAlias)
+      if (direct) return { provider, id: idOrAlias }
+      const mapped = view.mappings.find(row => str(row.alias) === idOrAlias
+        && (!provider || str(row.provider) === provider))
+      return mapped ? { provider: str(mapped.provider), id: str(mapped.target) } : { provider, id: idOrAlias }
+    }
     const result = await runToolBatch(list(args.items), context, async item => {
       const provider = str(item.provider)
-      const id = str(item.id)
+      const raw = str(item.id)
       const enabled = bool(item.enabled)
-      if (!provider || !id || enabled === undefined) throw new Error(t('参数不完整（需要 provider / id / enabled）'))
-      if (isCustomProvider(provider)) {
-        await customBinding(provider, id, id, { enabled })
+      if (!provider || !raw || enabled === undefined) throw new Error(t('参数不完整（需要 provider / id / enabled）'))
+      const { provider: targetProvider, id } = resolve(provider, raw)
+      if (isCustomProvider(targetProvider)) {
+        await customBinding(targetProvider, id, id, { enabled })
       } else {
         if (!api.setModelState) throw new Error(t('当前客户端缺少读取接口：{name}', { name: 'setModelState' }))
-        await api.setModelState({ provider, id, enabled })
+        await api.setModelState({ provider: targetProvider, id, enabled })
       }
-      return `${enabled ? '启用' : '禁用'} ${provider}/${id}`
+      return `${enabled ? t('启用') : t('禁用')} ${targetProvider}/${id}`
     }, t)
     refreshApp()
     return result
@@ -516,7 +529,8 @@ const setModelMapping: AssistantTool = {
   id: 'set_model_mapping',
   label: t('设置模型映射 ID'),
   kind: 'write',
-  desc: '给模型新增或删除映射名（对外名）。同一对外名可以在多个提供商各挂一条：下游用同一个名字请求，网关按账号优先级主备切换；也可以给不同家的同名模型各加前缀（如 ca/claude-sonnet-4.5）来精确指定某一家。一次可以改多条。删掉的映射名只是不再对外可用，不删任何模型。内置家与自定义提供商（custom- 前缀）都支持。',
+  desc: '给模型新增或删除映射名（对外名）。同一对外名可以在多个提供商各挂一条：下游用同一个名字请求，网关按账号优先级主备切换；也可以给不同家的同名模型各加前缀（如 ca/claude-sonnet-4.5）来精确指定某一家。一次可以改多条。删掉的映射名只是不再对外可用，不删任何模型。内置家与自定义提供商（custom- 前缀）都支持。\n\n'
+    + '**「改名之后只保留新名字」用 disableSource**：`action=add` 且 `disableSource=true` 时，同一个调用里会把上游原名禁用（等价于紧接着调一次 set_model_enabled=false）。例如把 `raccoon/sn-deepseek-v4-1-flash-1017` 映射成 `deepseek-v4-1-flash-1017` 并只想保留后者，就传 alias=deepseek-v4-1-flash-1017、disableSource=true。',
   params: {
     type: 'object',
     properties: {
@@ -530,6 +544,7 @@ const setModelMapping: AssistantTool = {
             id: { type: 'string', description: '上游模型 ID' },
             alias: { type: 'string', description: '要新增 / 删除的映射名（对外名）' },
             action: { type: 'string', enum: ['add', 'remove'], description: 'add = 新增映射，remove = 删除映射' },
+            disableSource: { type: 'boolean', description: '仅 add 有效：同时禁用上游原名，做到「只保留新映射名」' },
           },
           required: ['provider', 'id', 'alias', 'action'],
         },
@@ -551,11 +566,12 @@ const setModelMapping: AssistantTool = {
         rows: items.map(item => [
           str(item.provider),
           str(item.id),
-          str(item.action) === 'remove' ? t('删除') : t('新增'),
+          str(item.action) === 'remove' ? t('删除')
+            : (bool(item.disableSource) === true ? t('新增并禁用原名') : t('新增')),
           str(item.alias),
         ]),
       },
-      note: t('只改映射名，不动上游模型 ID；映射立即生效（新对话即可用）。'),
+      note: t('只改映射名，不动上游模型 ID；映射立即生效（新对话即可用）。标了「新增并禁用原名」的条目会同时把上游那个名字关掉。'),
     }
   },
   run: async (args, context) => {
@@ -576,7 +592,17 @@ const setModelMapping: AssistantTool = {
         if (!api.addModelMapping) throw new Error(t('当前客户端缺少读取接口：{name}', { name: 'addModelMapping' }))
         await api.addModelMapping(alias, id, provider)
       }
-      return `${action === 'remove' ? '删除' : '新增'} ${alias} → ${provider}/${id}`
+      // 「改名之后只保留新名字」：同一次调用里把上游原名关掉。
+      if (action === 'add' && bool(item.disableSource) === true) {
+        if (isCustomProvider(provider)) {
+          await customBinding(provider, id, id, { enabled: false })
+        } else {
+          if (!api.setModelState) throw new Error(t('当前客户端缺少读取接口：{name}', { name: 'setModelState' }))
+          await api.setModelState({ provider, id, enabled: false })
+        }
+        return `${t('新增')} ${alias} → ${provider}/${id}，${t('并禁用原名')} ${id}`
+      }
+      return `${action === 'remove' ? t('删除') : t('新增')} ${alias} → ${provider}/${id}`
     }, t)
     refreshApp()
     return result
@@ -745,6 +771,7 @@ export const ASSISTANT_TOOLS: AssistantTool[] = [
   ...ASSISTANT_READ_TOOLS,
   readAttachment,
   listModels,
+  ...ASSISTANT_ROUTING_TOOLS,
   listAccountBalance,
   setModelEnabled,
   setModelMapping,
@@ -774,11 +801,13 @@ export const TOOL_META: Array<{ id: string; label: string; desc: string; tag?: '
   ...ASSISTANT_READ_META,
   ...ASSISTANT_IMAGE_META,
   { id: 'list_models', label: t('获取模型列表'), desc: t('读各提供商的模型清单、映射名与启用状态。') },
+  { id: 'list_routing_groups', label: t('读取路由组'), desc: t('读自定义路由组的成员、参与状态与可选模型目录。') },
   { id: 'list_account_balance', label: t('查询账号余额'), desc: t('读各账号的额度 / 剩余用量。') },
   { id: 'set_model_enabled', label: t('启用 / 禁用模型'), desc: t('开关模型的对外可用性，不改其它属性。') },
   { id: 'set_model_mapping', label: t('设置模型映射 ID'), desc: t('新增 / 删除映射名，支持批量加前缀与同名合并到多家。') },
   { id: 'set_model_capability', label: t('修改模型能力'), desc: t('改上下文窗口 / 最大输出 Token / 工具调用等能力位。') },
   { id: 'test_model', label: t('发起模型测试'), desc: t('对指定模型发一次真实请求，回报连通性与耗时。'), tag: 'cost' },
+  { id: 'set_routing_members', label: t('增删路由组成员'), desc: t('把模型加入 / 移出路由组，或停用组内成员。'), tag: 'danger' },
   { id: 'set_provider_order', label: t('调整提供商顺位'), desc: t('改某一家的整组顺位（先试哪一家）。') },
   { id: 'set_account_order', label: t('调整账号优先级'), desc: t('改账号在全局队列里的名次，决定主备与切换顺序。') },
   { id: 'set_account_enabled', label: t('启用 / 禁用账号'), desc: t('禁用会把账号移出转发队列，线路可能因此断供。'), tag: 'danger' },

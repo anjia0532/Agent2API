@@ -99,7 +99,8 @@ pub struct TransportRequest {
     ///
     /// `Off` = 走原来的 reqwest + rustls 路径，与引入本字段之前**逐字等价**
     /// （这个字段对 `Off` 档不参与任何分支，`egress::client_for` 的实现也
-    /// 一行未动）。只有 WorkBuddy 一家是非 Off：它要冒充官方桌面端的 ClientHello。
+    /// 一行未动）。非 Off 的只有白名单里那批：WorkBuddy 两个地区（手写标定的
+    /// Node 形状）+ 浏览器 / Electron 系（`wreq-util` 的 Chrome 预设）。
     pub tls_profile: TlsProfile,
 }
 

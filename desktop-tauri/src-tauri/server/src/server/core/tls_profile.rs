@@ -19,12 +19,20 @@
 //! 所以这一档改用 **wreq**（reqwest 的硬分叉，TLS 后端是 BoringSSL）—— 它把
 //! ClientHello 的每一维都暴露成了 `TlsOptions` 的字段。
 //!
-//! ── 为什么只有 WorkBuddy 一家用 ─────────────────────────────
-//! 指纹是「冒充某个官方客户端」的手段，只对**确实在冒充**的那家有意义。
-//! 别家的上游不查这个（或者查的是另一套指纹），套上反而多一层失败面。
-//! 因此本模块是**白名单**形态：只有 `from_provider_id` 认得的 id 才返回
-//! [`TlsProfile::WorkBuddyOfficial`]，其余一律 [`TlsProfile::Off`]（= 原样走
-//! reqwest + rustls，与改动前逐字等价）。
+//! ── 两种档位：手写标定 与 浏览器预设 ────────────────────────
+//! 指纹是「冒充某个官方客户端」的手段，只对**确实在冒充**的家有意义。
+//! 本模块因此是**白名单**形态：`from_provider_id` 不认识的 id 一律
+//! [`TlsProfile::Off`]（= 原样走 reqwest + rustls，与改动前逐字等价）。
+//!
+//! 白名单里分两类：
+//!   * [`TlsProfile::WorkBuddyOfficial`] —— 官方客户端是 **Node/OpenSSL**，
+//!     `wreq-util` 没有这种形状，只能按实测 JA3 逐项手写（见下面的常量）；
+//!   * [`TlsProfile::Chrome`] —— 官方客户端是 **浏览器 / Electron**（Chromium
+//!     栈），直接取 `wreq-util` 的版本预设：TLS 与 h2 一起对齐，省掉手写。
+//!
+//! 判据不是「哪家被风控过」，而是**适配器有没有在冒充**：UA 已经自称成浏览器
+//! 或官方客户端的，握手就必须跟着对上（issue #590 的根因）；UA 明写
+//! `agent2api-*` 的家不开档位 —— 它们没在装，加上反而是新的矛盾。
 //!
 //! ── 与 hub 的 Go uTLS 桥对齐 ────────────────────────────────
 //! 参照实现是 `workbuddy2api-hub` 的 `tools/wb-tls-bridge`（Go uTLS 的
@@ -62,26 +70,64 @@ pub enum TlsProfile {
     Off,
     /// 冒充 WorkBuddy 官方桌面端（Node/OpenSSL 形状的 ClientHello）。
     WorkBuddyOfficial,
+    /// 冒充浏览器 / Electron 客户端：按 Chrome 主版本取 `wreq-util` 的预设
+    /// （密码套件、扩展顺序、曲线、ALPN 一起对齐，h2 保留）。
+    ///
+    /// 装的是「Chrome 主版本」而不是「某个 provider」：同一版本号可以同时服务
+    /// 多家，也便于将来按实测值收窄。版本取自各家的 `User-Agent`（适配器已经
+    /// 自称的那个 Chrome 版本），UA 与 TLS 才不会互相打脸。
+    Chrome(u16),
 }
 
 impl TlsProfile {
     /// provider id → 指纹档位（唯一的判定入口）。
     ///
-    /// 判定复用 `core::providers::workbuddy::Region`（那一处已经是「workbuddy
-    /// 系有哪两个 id」的唯一真相：`workbuddy` / `workbuddy-intl`），本模块不
-    /// 自己再抄一份字符串 —— 将来加第三个地区，这里自动跟上。
+    /// ── 判据：适配器有没有「自称成别的客户端」────────────────────
+    /// 指纹只解决一件事：**让 UA 与 ClientHello 互相印证**。因此只有那些
+    /// 适配器已经在冒充官方 / 浏览器 UA 的家才开档位 —— 把 UA 改成 Chrome
+    /// 却用 rustls 握手，等于主动制造「UA 说自己是 Chrome、握手说自己是
+    /// rustls」的矛盾信号（见 issue #590）。
+    ///
+    /// 反过来，那些 UA 明写 `agent2api-*` / 自家代理名的家（accio、atomcode、
+    /// monkeycode、commandcode…）**不开**：它们本来就没在装官方客户端，加一层
+    /// 浏览器指纹只是换一种不自洽。等哪天真的要去冒充，再连同 UA 一起改。
+    ///
+    /// 版本号来源见每条注释的 UA 原文；`wreq-util` 预设最高到 Chrome149，
+    /// 更高的（orcaterm 155 / kimi-work 150）取 149。
     pub fn from_provider_id(provider_id: &str) -> TlsProfile {
-        match Region::from_provider_id(provider_id) {
-            Some(_) => TlsProfile::WorkBuddyOfficial,
-            None => TlsProfile::Off,
+        if Region::from_provider_id(provider_id).is_some() {
+            return TlsProfile::WorkBuddyOfficial;
+        }
+        match provider_id {
+            // ── UA 自称的 Chrome 版本即目标版本 ──────────────────────
+            // UA: Chrome/147.0.0.0（桌面浏览器形态）
+            "doubaowork" => TlsProfile::Chrome(147),
+            // UA: Chrome/146.0.0.0
+            "kuku" => TlsProfile::Chrome(146),
+            // UA: Chrome/126.0.0.0（网页版同款）
+            "ima" | "meoo" => TlsProfile::Chrome(126),
+            // UA: Chrome/150.0.7871.250（Electron 43.7.7）—— 预设上限 149
+            "kimi-work" => TlsProfile::Chrome(149),
+            // UA: Chrome/155.0.0.0 —— 同上，取 149
+            "orcaterm" => TlsProfile::Chrome(149),
+            // ── 官方客户端是 Electron（Chromium 栈），UA 只暴露客户端版本 ──
+            // lobsterai 的警告（issue #590）就是这一族：UA 是 `LobsterAI/0.1.0`，
+            // 握手却是 rustls。具体 Chromium 版本没实测，先取当前主流版本；
+            // 拿到官方安装包的实测值后再逐家收窄。
+            "lobsterai" | "qoder" | "qoder-intl" | "trae" | "cline-free" | "cline-pass" => {
+                TlsProfile::Chrome(145)
+            }
+            // 其余一律 Off：与引入指纹之前逐字等价。
+            _ => TlsProfile::Off,
         }
     }
 
     /// 档位名（进日志 / 缓存键 / 单测断言用；**不要**本地化）。
-    pub fn name(self) -> &'static str {
+    pub fn name(self) -> String {
         match self {
-            TlsProfile::Off => "off",
-            TlsProfile::WorkBuddyOfficial => "workbuddy-official",
+            TlsProfile::Off => "off".to_string(),
+            TlsProfile::WorkBuddyOfficial => "workbuddy-official".to_string(),
+            TlsProfile::Chrome(major) => format!("chrome-{major}"),
         }
     }
 
@@ -98,7 +144,7 @@ impl TlsProfile {
     /// 不缓存是为了避免「进程级 OnceLock 里塞一个可能构造失败的半成品」。
     pub(crate) fn tls_options(self) -> Option<TlsOptions> {
         match self {
-            TlsProfile::Off => None,
+            TlsProfile::Off | TlsProfile::Chrome(_) => None,
             TlsProfile::WorkBuddyOfficial => Some(workbuddy_options(true)),
         }
     }
@@ -110,10 +156,71 @@ impl TlsProfile {
     /// rustls 好得多）。`Off` 同样返回 `None`。
     pub(crate) fn tls_options_without_sigalgs(self) -> Option<TlsOptions> {
         match self {
-            TlsProfile::Off => None,
+            TlsProfile::Off | TlsProfile::Chrome(_) => None,
             TlsProfile::WorkBuddyOfficial => Some(workbuddy_options(false)),
         }
     }
+}
+
+/// Chrome 主版本 → `wreq-util` 预设（取「不超过它的最高一档」）。
+///
+/// 预设是有限集合（Chrome100…Chrome149，中间有跳号），所以不能直接按版本号
+/// 命名变体；UA 里写 155 的（orcaterm）落到最高一档 149，比退回 rustls 近得多。
+///
+/// 用预设而不是手写 `TlsOptions` 的理由：一条 Chrome 指纹不只有密码套件与
+/// 扩展顺序，还包括 h2 的 SETTINGS、伪头顺序与 ALPN —— 手写只能对上 JA3 那
+/// 几维，`wreq-util` 是整套（同一作者维护，跟着 Chrome 发版更新）。
+pub fn chrome_profile(major: u16) -> wreq_util::Profile {
+    use wreq_util::Emulation;
+    const PRESETS: &[(u16, wreq_util::Profile)] = &[
+        (100, Emulation::Chrome100),
+        (101, Emulation::Chrome101),
+        (104, Emulation::Chrome104),
+        (105, Emulation::Chrome105),
+        (106, Emulation::Chrome106),
+        (107, Emulation::Chrome107),
+        (108, Emulation::Chrome108),
+        (109, Emulation::Chrome109),
+        (110, Emulation::Chrome110),
+        (114, Emulation::Chrome114),
+        (116, Emulation::Chrome116),
+        (117, Emulation::Chrome117),
+        (118, Emulation::Chrome118),
+        (119, Emulation::Chrome119),
+        (120, Emulation::Chrome120),
+        (123, Emulation::Chrome123),
+        (124, Emulation::Chrome124),
+        (126, Emulation::Chrome126),
+        (127, Emulation::Chrome127),
+        (128, Emulation::Chrome128),
+        (129, Emulation::Chrome129),
+        (130, Emulation::Chrome130),
+        (131, Emulation::Chrome131),
+        (132, Emulation::Chrome132),
+        (133, Emulation::Chrome133),
+        (134, Emulation::Chrome134),
+        (135, Emulation::Chrome135),
+        (136, Emulation::Chrome136),
+        (137, Emulation::Chrome137),
+        (138, Emulation::Chrome138),
+        (139, Emulation::Chrome139),
+        (140, Emulation::Chrome140),
+        (141, Emulation::Chrome141),
+        (142, Emulation::Chrome142),
+        (143, Emulation::Chrome143),
+        (144, Emulation::Chrome144),
+        (145, Emulation::Chrome145),
+        (146, Emulation::Chrome146),
+        (147, Emulation::Chrome147),
+        (148, Emulation::Chrome148),
+        (149, Emulation::Chrome149),
+    ];
+    PRESETS
+        .iter()
+        .rev()
+        .find(|(version, _)| *version <= major)
+        .map(|(_, profile)| *profile)
+        .unwrap_or(Emulation::Chrome100)
 }
 
 /// WorkBuddy 官方桌面端的 ClientHello 形状。
@@ -269,16 +376,22 @@ mod tests {
 
     /// 其余一切 id（含大小写变形、空串、前缀相近的）都必须落到 `Off` ——
     /// 这是「不波及别家 provider」的判据。
+    ///
+    /// 注意：进了 [`TlsProfile::for_provider`] 白名单的家（qoder / trae / cline
+    /// 等）不在这张表里，它们由 `chrome_providers_map_to_presets` 单独钉住。
     #[test]
     fn every_other_provider_stays_off() {
         for provider_id in [
             "",
             "zcode",
-            "qoder",
             "antigravity",
             "codearts",
-            "trae",
-            "cline",
+            // UA 明写 `agent2api-*` / 自家代理名：本来就没在装官方客户端，
+            // 加一层浏览器指纹只是换一种不自洽（见 from_provider_id 的说明）
+            "accio",
+            "atomcode",
+            "monkeycode",
+            "commandcode",
             "custom",
             // 大小写变形不是我们的 id（id 是全小写的字面量）
             "WorkBuddy",
@@ -287,13 +400,58 @@ mod tests {
             "workbuddy-intl-x",
             "workbuddyx",
             "x-workbuddy",
+            // 带 -intl 后缀但不是我们登记过的 id
+            "kimi-work-intl",
         ] {
             assert_eq!(
                 TlsProfile::Off,
                 TlsProfile::from_provider_id(provider_id),
-                "{provider_id} 不该命中 WorkBuddy 档"
+                "{provider_id} 不该命中任何指纹档"
             );
         }
+    }
+
+    /// Chrome 档的映射表：版本取自各家适配器**已经自称**的 UA 版本。
+    ///
+    /// 改这张表之前先回去看那家的 `USER_AGENT` 常量 —— UA 版本与 TLS 版本
+    /// 差得越远，「UA 与握手互相印证」这个前提就越弱。
+    #[test]
+    fn chrome_providers_map_to_presets() {
+        // UA 里直接写了 Chrome 版本的
+        assert_eq!(TlsProfile::Chrome(147), TlsProfile::from_provider_id("doubaowork"));
+        assert_eq!(TlsProfile::Chrome(146), TlsProfile::from_provider_id("kuku"));
+        assert_eq!(TlsProfile::Chrome(126), TlsProfile::from_provider_id("ima"));
+        assert_eq!(TlsProfile::Chrome(126), TlsProfile::from_provider_id("meoo"));
+        // UA 写 150 / 155，预设上限 149
+        assert_eq!(TlsProfile::Chrome(149), TlsProfile::from_provider_id("kimi-work"));
+        assert_eq!(TlsProfile::Chrome(149), TlsProfile::from_provider_id("orcaterm"));
+        // 官方客户端是 Electron（Chromium 栈），Chromium 版本未实测
+        for id in ["lobsterai", "qoder", "qoder-intl", "trae", "cline-free", "cline-pass"] {
+            assert_eq!(TlsProfile::Chrome(145), TlsProfile::from_provider_id(id), "{id}");
+        }
+        // Chrome 档不吃手写 TlsOptions（走 wreq-util 预设）
+        assert!(TlsProfile::Chrome(147).tls_options().is_none());
+        assert!(TlsProfile::Chrome(147).tls_options_without_sigalgs().is_none());
+    }
+
+    /// 版本 → 预设的「取不超过它的最高一档」规则：跳号与超上限都不能退化成默认。
+    #[test]
+    fn chrome_preset_lookup_never_falls_back_to_oldest() {
+        // 162 没有预设，应落到 149 而不是 100
+        assert_eq!(
+            crate::server::core::tls_profile::chrome_profile(162),
+            crate::server::core::tls_profile::chrome_profile(149)
+        );
+        // 跳号（125 没有）取 124
+        assert_eq!(
+            crate::server::core::tls_profile::chrome_profile(125),
+            crate::server::core::tls_profile::chrome_profile(124)
+        );
+        // 下限：比 100 还小时也只退到最老一档，不 panic
+        assert_eq!(
+            crate::server::core::tls_profile::chrome_profile(90),
+            crate::server::core::tls_profile::chrome_profile(100)
+        );
     }
 
     /// `Off` 档不给 wreq 配置（调用方据此走原来的 reqwest 路径）。

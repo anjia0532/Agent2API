@@ -264,6 +264,14 @@ fn defer_to_next_account(
 /// 它的出路只有换号一条（见 [`defer_to_next_account`]）。
 const TRANSIENT_RETRY_STATUSES: &[u16] = &[408, 500, 502, 503, 504];
 
+/// 429 原地重试的次数（仅当**没有其它候选账号**时启用）。
+///
+/// 上游的限流按时间窗计数：实测同一把 Key 连发 20 个流式请求，会有 1–2 个
+/// 429，隔一两秒再发就过。桌面端 OpenAI SDK 默认就把 429 吞掉重试，所以用户
+/// 那边看不到；网关在没有可换账号时也该照做，而不是把 429 直接抛给客户端、
+/// 让用户自己点重试。
+const QUOTA_RETRY_MAX: usize = 2;
+
 /// 按**请求体字节数**拒收的状态码：这一档的结论只由「这份 body 有多大」决定，
 /// 重发同一份字节必然得到同一个失败 ⇒ 不进原地重发（见 [`fallback_retry_advice`]）。
 ///
@@ -647,6 +655,8 @@ async fn attempt_queue(
     let mut budget = RetryBudget::new(settings.resend_budget());
     let switch_total = settings.switch_budget();
     let mut switches_left = switch_total;
+    // 429 的原地重试预算（与换号预算互不抵扣，见 `QUOTA_RETRY_MAX`）
+    let mut quota_retries_left = QUOTA_RETRY_MAX;
     // ── 系统提示词的降级标记（对应参考项目的 `degradedApplied`）────────
     // `true` = **降级期已生效**：进入本请求时降级期已经开着（状态机在别的请求
     // 里被触发过），或本请求撞了内容拦截后由下面「动作 0」置位。置位后不再重复
@@ -1294,9 +1304,10 @@ async fn attempt_queue(
                 system_proxy_when_unset: ctx.proxy_override.is_none()
                     && adapter.system_proxy_when_unset(),
                 // 出网 TLS 指纹档位：由 **provider id** 决定（唯一判定入口见
-                // `TlsProfile::from_provider_id`）。当前只有 WorkBuddy 两个地区
-                // 是非 Off —— 它们要冒充官方桌面端的 ClientHello；其余家恒 Off，
-                // 走原来的 reqwest + rustls 路径，行为与改动前逐字等价。
+                // `TlsProfile::from_provider_id`）。WorkBuddy 两个地区走手写
+                // 标定的 Node 形状，浏览器 / Electron 那批（doubaowork、kuku、
+                // lobsterai、qoder…）走 `wreq-util` 的 Chrome 预设；**其余家恒
+                // Off**，走原来的 reqwest + rustls 路径，行为与改动前逐字等价。
                 tls_profile: TlsProfile::from_provider_id(provider_id),
             };
             // ── 调试模式：抓一份即将发出去的原始报文 ──────────────────
@@ -1710,6 +1721,32 @@ async fn attempt_queue(
                                     continue 'accounts;
                                 }
                                 None => {
+                                    // 429 且没有其它候选账号：原地退避重试。
+                                    if quota_retries_left > 0 {
+                                        quota_retries_left -= 1;
+                                        let wait_ms = 1_500u64
+                                            * (QUOTA_RETRY_MAX - quota_retries_left) as u64;
+                                        logging::console_line(
+                                            "[Upstream]",
+                                            &format!(
+                                                "⚠️ 上游限流（{}），没有其它账号可换，\
+                                                 {} ms 后原地重试（剩余 {} 次）",
+                                                *status, wait_ms, quota_retries_left,
+                                            ),
+                                        );
+                                        sleep_or_cancel(&ctx.telemetry, wait_ms).await;
+                                        // 刚落的冷却与「已试过」标记都会让选路继续
+                                        // 跳过这个账号，先撤掉再回到选路循环。
+                                        let store = service.store.clone();
+                                        let id = account_id.clone();
+                                        let wire = wire_model.clone();
+                                        let _ = crate::server::core::blocking::run(move || {
+                                            store.clear_rate_limit(&id, &wire)
+                                        })
+                                        .await;
+                                        tried_ids.retain(|id| id != &attempt_key);
+                                        continue 'accounts;
+                                    }
                                     // 所有候选都在冷却 / 禁用里 —— 把**最早的恢复时刻**
                                     // 带进文案：客户端（Claude Code / Codex 等会读这条
                                     // 文案的）才能做合法的退避等待，而不是立刻重试再撞

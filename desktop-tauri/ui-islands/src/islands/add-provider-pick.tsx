@@ -177,6 +177,7 @@ export const PROVIDER_ICONS: Record<string, string> = {
   'qwenwork-intl': 'assets/providers/qwenwork.svg',
   'qwenwork-enterprise': 'assets/providers/qwenwork.svg',
   'kimi-work': 'assets/providers/kimi-work.svg',
+  kimi: 'assets/providers/kimi.svg',
   opendesign: 'assets/providers/opendesign.svg',
   'nous-portal': 'assets/providers/nous-portal.svg',
   'claude-subscription': 'assets/providers/anthropic.png',

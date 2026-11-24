@@ -78,7 +78,7 @@ const SCOPED_RUNTIME_IDS: [&str; 13] = [
 /// 从报表里掉进 `other`。同理 `agents` / `login` 里的 `CodeBuddy` 字样是
 /// WorkBuddy 官方客户端的**引擎名与登录域**（`CodeBuddyExtension` 凭证目录、
 /// `codebuddy.cn`），删了会直接打断 WorkBuddy 自己的凭证发现与网页登录。
-const SUSPENDED_IDS: [&str; 18] = [
+const SUSPENDED_IDS: [&str; 17] = [
     "cursor",
     "devin",
     "factory",
@@ -88,7 +88,6 @@ const SUSPENDED_IDS: [&str; 18] = [
     "minimax-code-global",
     "qwenwork-intl",
     "qwenwork-enterprise",
-    "kimi-work",
     "opendesign",
     "nous-portal",
     "claude-subscription",
