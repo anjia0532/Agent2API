@@ -137,6 +137,40 @@ COPY desktop-tauri/ui /bundle/ui
 COPY LICENSE /bundle/LICENSE
 COPY licenses/ /bundle/licenses/
 
+# ── Bun 运行时（Magpie 脚本插件用）────────────────────────────
+# Kimi Work / TeleAgent / ima-auth 这类脚本插件首次启用都要过 `bun::ensure()`；
+# 内网与容器常常连不上 agent2api.dev（实测 36 MB 的包 180 秒只下来 64 KB），
+# 于是永久卡在「正在下载 Bun 运行时」。这里在构建期下载官方包、按
+# `script/bun.rs` 里的 sha256 校验后放进镜像固定路径 `/opt/agent2api-runtimes`，
+# 运行时优先命中它，不再按需下载。
+#
+# arm64 官方源当前没有对应资产（下载 404）：此时打印警告并跳过预置，
+# 运行时会回落到配置目录的按需下载（那是上游资源缺口，不是本阶段吞掉错误）。
+FROM debian:bookworm-slim AS bun
+ARG TARGETARCH
+ARG HTTP_PROXY=""
+ARG HTTPS_PROXY=""
+RUN set -u; \
+    case "$TARGETARCH" in \
+        amd64) target=bun-linux-x64-baseline; sha=c678040f14fe0440eb839d37cbd0ce4c051a32da72806ac97de6a6aab6bf728f ;; \
+        arm64) target=bun-linux-arm64;       sha=54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7 ;; \
+        *) echo "no Bun runtime asset for $TARGETARCH; skipped" >&2; exit 0 ;; \
+    esac; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends curl unzip ca-certificates; \
+    mkdir -p "/opt/agent2api-runtimes/bun/1.4.2/$target"; \
+    if curl -fsSL --retry 3 --max-time 600 -o /tmp/bun.zip \
+         "https://agent2api.dev/downloads/runtimes/bun/1.4.2/$target.zip"; then \
+        echo "$sha  /tmp/bun.zip" | sha256sum -c -; \
+        unzip -p /tmp/bun.zip "$target/bun" > "/opt/agent2api-runtimes/bun/1.4.2/$target/bun"; \
+        chmod 755 "/opt/agent2api-runtimes/bun/1.4.2/$target/bun"; \
+        rm -f /tmp/bun.zip; \
+    else \
+        echo "warning: Bun $target 下载失败，镜像不预置；运行时将回落到按需下载" >&2; \
+        rm -f /tmp/bun.zip; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*
+
 # ── 运行时 ──────────────────────────────────────────────────
 # bookworm-slim + ca-certificates（出站 HTTPS）+ curl（HEALTHCHECK）。
 # 网关链的是 rustls（纯 Rust），运行时没有任何额外的共享库要求。
@@ -146,6 +180,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/agent2api-server /usr/local/bin/agent2api-server
+COPY --from=bun /opt/agent2api-runtimes /opt/agent2api-runtimes
 COPY desktop-tauri/ui /app/ui
 COPY LICENSE /app/LICENSE
 COPY licenses/ /app/licenses/

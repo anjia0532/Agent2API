@@ -70,7 +70,25 @@ fn executable() -> &'static str {
         "bun"
     }
 }
+
+/// 随镜像 / 安装包预置的运行时目录。
+///
+/// 容器与内网主机常常连不上 `agent2api.dev`（实测 36 MB 的包 180 秒只下来 64 KB），
+/// 而脚本插件（Kimi Work、TeleAgent、ima-auth…）首次启用都要过 `ensure()`；
+/// 每次现下既慢又容易卡在「正在下载」。镜像构建时把校验过的运行时放到这里，
+/// `installed()` 命中即直接探活使用，不再发起下载。桌面/其它平台没有该目录，
+/// 自然回落到配置目录里的按需下载。
+fn bundled_dir() -> Result<PathBuf, String> {
+    Ok(PathBuf::from("/opt/agent2api-runtimes/bun")
+        .join(VERSION)
+        .join(asset()?.0))
+}
+
 fn installed() -> Result<PathBuf, String> {
+    let bundled = bundled_dir()?.join(executable());
+    if bundled.is_file() {
+        return Ok(bundled);
+    }
     Ok(crate::server::config::config_dir()
         .join("runtimes")
         .join("bun")
@@ -79,13 +97,22 @@ fn installed() -> Result<PathBuf, String> {
         .join(executable()))
 }
 
+/// 当前 `installed()` 命中的来源，供面板区分「镜像自带」与「按需下载」。
+pub fn source() -> &'static str {
+    match bundled_dir() {
+        Ok(bundled) if bundled.join(executable()).is_file() => "bundled",
+        _ => "downloaded",
+    }
+}
+
 pub fn snapshot() -> Value {
     match installed() {
         Ok(path) => {
             let error = last_error().lock().ok().and_then(|saved| saved.clone());
-            json!({ "version": VERSION, "installed": path.is_file(), "path": path, "downloaded": true, "error": error })
+            json!({ "version": VERSION, "installed": path.is_file(), "path": path,
+                    "source": source(), "downloaded": source() == "downloaded", "error": error })
         }
-        Err(error) => json!({ "version": VERSION, "installed": false, "error": error }),
+        Err(error) => json!({ "version": VERSION, "installed": false, "source": "downloaded", "error": error }),
     }
 }
 
