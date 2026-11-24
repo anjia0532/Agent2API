@@ -382,7 +382,7 @@ fn translate_completion(
         },
         TestProtocol::Responses => {
             let response_body =
-                responses::responses_from_chat(&chat_completion, model, protocol_request);
+                responses::responses_from_chat(&chat_completion, model, protocol_request, false);
             let raw_response = pipeline::capture_raw_json(&response_body);
             if response_body.get("status").and_then(Value::as_str) == Some("failed") {
                 let message = response_body
@@ -604,7 +604,8 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
     // `ensure_id` 只在 id 为空时才写入，所以有前端 id 时要用**没带 id 的**
     // 槽位（`new`），否则会保留自己生成的那个
     let given_id = text_field(&payload, "test_id", 64);
-    let telemetry = Arc::new(RequestTelemetry::new());
+    let telemetry = Arc::new(RequestTelemetry::new_with_model_key(access.key_source));
+    telemetry.capture_prompt_request(&access.source, &model);
     if !given_id.is_empty() {
         telemetry.ensure_id(&given_id);
     }
@@ -618,7 +619,7 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
     }
     // 断线兜底：handler 被取消（前端关掉结果弹窗 = abort 掉 fetch）时补 408 终态。
     // 正常路径必须显式 `complete()`，见下面两条出口
-    let mut guard = DisconnectGuard::new(state.request_stats(), test_id.clone());
+    let mut guard = DisconnectGuard::new(state.request_stats(), telemetry.clone(), started_at);
     // 请求日志的下游请求原文记录按所选协议组装出的请求体（预览对话可直接还原气泡）；
     // 与真实流量同一道闸：仅调试模式开启时采集（见 `capture_raw_json`）
     let raw_request = pipeline::capture_raw_json(&protocol_request);
@@ -750,6 +751,11 @@ async fn run_forward(
             reply: String::new(),
             reasoning_text: String::new(),
             raw_response: None,
+        },
+        Ok(Ok(ForwardOutcome::Native(_))) => TestOutcome {
+            status: 502,
+            error: Some("模型检查收到意外的原生协议响应".to_string()),
+            reply: String::new(), reasoning_text: String::new(), raw_response: None,
         },
         Ok(Ok(ForwardOutcome::Completion { body })) => {
             translate_completion(protocol, model, protocol_request, 200, body)

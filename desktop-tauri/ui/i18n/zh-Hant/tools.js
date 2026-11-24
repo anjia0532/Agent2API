@@ -1,2 +1,0 @@
-/* Agent2API 词典构建产物：zh-Hant/tools —— 由 desktop-tauri/i18n/build.mjs 生成，请勿手改；源头是 i18n-src/*.json */
-window.wbI18nDict = window.wbI18nDict || {}; Object.assign(window.wbI18nDict, { "DSH 使用 Agent 页当前选择的配置目标。写入后请在 DSH 中确认工具是否出现，必要时重启对应客户端。": "DSH 使用 Agent 頁目前選擇的設定目標。寫入後請在 DSH 中確認工具是否出現，必要時重新啟動對應用戶端。", "MCP & Skills": "MCP & Skills", "将搜索、视觉等能力通过 MCP 或 Skills 接入客户端。": "透過 MCP 或 Skills，讓用戶端使用搜尋、視覺等功能。" });

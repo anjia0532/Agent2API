@@ -12,9 +12,8 @@
 //!     重启都不再查，仍等到 10:20；
 //!   - **停机期间只补一次**：休眠 / 关机错过的那一轮在启动后跑一次，不补跑
 //!     期间的每一轮；
-//!   - **失败有冷却**：默认按连续失败次数延长等待（上限一天），更新检查只保留
-//!     上游要求的等待。冷却跨重启保留，手动触发是否越过由调用点选择
-//!     （见 [`ManualBackoff`]）。
+//!   - **失败有冷却**：普通任务按连续失败次数延长等待（上限一天）；更新查询
+//!     只保留自动排期，GitHub 限流由请求层按线路保存，不能让一条线路阻塞整轮。
 //!
 //! ── 硬约束：请求发出**之前**就记一笔尝试 ─────────────────────
 //! `claim` 在返回执行权之前就把 `lastAttemptAt` / `nextRunAt` 写进库。理由：
@@ -122,26 +121,16 @@ impl TaskState {
         self.describe_wait(true)
     }
 
-    pub(super) fn use_upstream_backoff(&mut self) -> bool {
-        if self.failure_backoff == FailureBackoff::UpstreamOnly {
-            return false;
-        }
+    pub(super) fn use_source_backoff(&mut self) -> bool {
+        let changed = self.failure_backoff != FailureBackoff::UpstreamOnly || self.retry_at != 0;
         self.failure_backoff = FailureBackoff::UpstreamOnly;
-        if self.last_error.is_some() {
-            // 旧错误摘要保留了任务退避叠加前的上游等待秒数，不能沿用混合后的 retry_at。
-            let upstream_retry_at = self.last_error.as_deref()
-                .and_then(|message| message.split_once("GitHub 接口限流中，请在 "))
-                .and_then(|(_, tail)| tail.split_once(" 秒后重试"))
-                .and_then(|(seconds, _)| seconds.parse::<i64>().ok())
-                .filter(|seconds| *seconds > 0)
-                .map(|seconds| self.last_run_at.saturating_add(seconds.saturating_mul(1000)))
-                .unwrap_or(0);
-            self.retry_at = self.retry_at.min(upstream_retry_at).max(0);
-            let scheduled_at = self.last_run_at.max(self.last_attempt_at)
-                .saturating_add(self.interval_ms.max(60_000));
-            self.next_run_at = self.next_run_at.min(scheduled_at.max(self.retry_at));
-        }
-        true
+        self.retry_at = 0;
+        let scheduled_at = self.last_run_at.max(self.last_attempt_at)
+            .saturating_add(self.interval_ms.max(0));
+        let next_run_at = self.next_run_at.min(scheduled_at);
+        let changed = changed || self.next_run_at != next_run_at;
+        self.next_run_at = next_run_at;
+        changed
     }
 
     fn describe_wait(&self, backoff_bypassed: bool) -> String {
@@ -232,10 +221,8 @@ pub fn schedule_now(key: &str) -> Result<(), String> {
 
 /// 清除一条任务的**失败冷却**（`retry_at` 归零），不动排期与最近尝试时间。
 ///
-/// 用途：调用方确认「上次失败的前提条件已经变了」—— 对更新检查就是换出网线路 /
-/// 换 GitHub 令牌（冷却记的是某一个配额桶的恢复时刻，匿名按出口 IP 计、带令牌
-/// 按用户计，换了桶之后旧冷却不再适用）。清掉它让用户立刻能重试一次，而不是
-/// 对着界面上好端端的「检查更新」按钮空等几十分钟。
+/// 用途：调用方确认上次失败的前提已经改变，例如更新时更换出网代理。
+/// 清除等待后即可按任务原有规则重新执行。
 ///
 /// 排期（`next_run_at`）**保持不动**：定时任务仍按自己的间隔跑，这条函数只解开
 /// 「现在不让试」的那把锁。`adjust_clock` 与其它入口一样先跑一遍，防系统时钟

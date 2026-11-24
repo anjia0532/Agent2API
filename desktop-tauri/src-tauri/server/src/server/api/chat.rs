@@ -51,6 +51,7 @@ use serde_json::{json, Value};
 
 use crate::server::config;
 use crate::server::core::compact_routing::{self, RequestFormat};
+use crate::server::core::title_routing;
 use crate::server::core::upstream::cancellation;
 use crate::server::core::upstream::continuation::{self, Continuation};
 use crate::server::core::upstream::usage::RequestTelemetry;
@@ -77,6 +78,7 @@ pub async fn chat_completions(
     // 裸 `Extension<T>` 那样直接拒绝请求（那会把整个免鉴权模式打回 500）。
     key_scope: Option<Extension<crate::server::core::key_scope::KeyScope>>,
     key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
+    key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
     body: Bytes,
 ) -> Response {
     let scope = key_scope.map(|Extension(scope)| scope);
@@ -114,9 +116,13 @@ pub async fn chat_completions(
         .map(|items| items.len())
         .unwrap_or(0);
     let user_agent = pipeline::user_agent_of(&headers);
+    let body_len = body.len();
+    let dedupe_key = pipeline::sha256_hex(&body);
+    let raw_request = pipeline::capture_raw_body(&body);
 
     // ③ 调试落盘：保存最近一次入站请求体，供重放分析（覆盖写）
     write_debug_files(&body, method, path, &user_agent);
+    drop(body);
 
     // ④ 模型路由走公共管道（默认模型回落 / 别名映射 / 目录校验，
     //    与另外两条协议入口逐条同源）。下游原始请求名在改写前取一次：
@@ -127,7 +133,14 @@ pub async fn chat_completions(
     // 两边前后一致，见 client_reasoning_of 的说明）
     let client_reasoning = pipeline::client_reasoning_of(&payload);
     let compact_client = compact_routing::client_for_request(&request_source.behavior_client, &payload, RequestFormat::Chat);
-    let requested_model = match super::request_prepare::resolve_client_model(&state, &mut payload, scope.as_ref(), compact_client).await {
+    // 标题请求只在不命中压缩时判：两者都是「把这条请求换成便宜模型」，同时命中会互相覆盖。
+    let special = if compact_client.is_some() {
+        super::request_prepare::SpecialRoute::compact(compact_client)
+    } else {
+        super::request_prepare::SpecialRoute::title(title_routing::client_for_request(
+            &request_source.behavior_client, &headers, &payload, false))
+    };
+    let requested_model = match super::request_prepare::resolve_client_model(&state, &mut payload, scope.as_ref(), special).await {
         Ok(model) => model,
         Err(error) => {
             record_early_failure(
@@ -146,15 +159,13 @@ pub async fn chat_completions(
         &format!(
             "← {method} {path} model={} stream={stream} msgs={message_count} bytes={} ua={user_agent}",
             if requested_model.is_empty() { "(未指定)" } else { &requested_model },
-            body.len(),
+            body_len,
         ),
     );
 
-    // ⑤ 转发：请求体原样交给转发层（内容处理在每家 provider 发送前按作用范围
-    // 逐家判定，见 `core::upstream::payload` 的 `send_body`）；去重键取**客户端
-    // 原始请求体**的哈希，与「某一家是否被处理」无关。
-    let dedupe_key = pipeline::sha256_hex(&body);
-    let telemetry = Arc::new(RequestTelemetry::with_id());
+    // 原始请求的去重键已在模型改写前计算。
+    let telemetry = Arc::new(RequestTelemetry::with_model_key(key_source.map(|Extension(source)| source)));
+    telemetry.capture_prompt_request(&request_source, &client_model);
     // 「进行中」行：模型解析已成功、转发即将开始 —— 先插一条 status=0 的明细，
     // 让请求日志在响应还没跑完时就能看到这条请求（收尾时由 `record` 的 UPDATE
     // 补全终态字段，生命周期见 `RequestStats::record_started`）。早失败路径
@@ -182,7 +193,7 @@ pub async fn chat_completions(
     // 客户端在响应产生前断开时 axum 会直接取消 handler，收尾记账走不到 ——
     // 守卫的 Drop 补一条 408 终态（详见 `DisconnectGuard` 的说明）。
     // 正常路径必须显式调 `complete()` / `handoff()`，见下面的三个出口。
-    let mut guard = DisconnectGuard::new(state.request_stats(), telemetry_id.clone());
+    let mut guard = DisconnectGuard::new(state.request_stats(), telemetry.clone(), started_at);
     // 在途回写：选路一定就把「谁在承载」、发送体一定稿就把「上游真名」写进这条
     // 进行中行（连同尝试链、首响、脱敏命中）—— 列表页 1 秒轮询，于是这些读数在
     // 转发期间就能看到，不必等收尾。接线在这里、core 只持有闭包，理由见
@@ -192,10 +203,6 @@ pub async fn chat_completions(
         telemetry_id,
         started_at,
     ));
-    // 下游原始请求体在此刻抄一份（request_raw 表的请求侧，见 `capture_raw_body`）：
-    // body 还是客户端发来的原值；送进转发层后 payload 会被就地改写（默认模型注入）。
-    // **仅调试模式开启时采集** —— 关着时这里是零开销的 None（预览对话没有正文）
-    let raw_request = pipeline::capture_raw_body(&body);
     // 自动续写的上下文（开关 `autoContinue` **默认关**）。关着时这里连一份 clone
     // 都不做 —— `plan()` 先问开关，再决定要不要复制请求体/请求头/白名单。
     // 判据、多轮拼接与用量合并口径都在 `core::upstream::continuation`。
@@ -230,6 +237,14 @@ pub async fn chat_completions(
     let stats = state.request_stats();
 
     match outcome {
+        Ok(ForwardOutcome::Native(response)) => {
+            let context = RecordContext {
+                stats, telemetry, started_at, model: requested_model.clone(), client_model,
+                client_reasoning, status: i64::from(response.status), raw_request, raw_response: None,
+                is_test: false, source: request_source,
+            };
+            super::protocol::native_response::respond(response, context, &mut guard)
+        }
         Ok(ForwardOutcome::Stream { status, stream: source }) => {
             // 流式：记账**不能**在这里做 —— 这里只是「响应头已就绪」，
             // 内容还在下发。包装一层，由流自己在跑完/被丢弃时记账
@@ -241,6 +256,7 @@ pub async fn chat_completions(
                 Some(context) => context.stream(source),
                 None => source,
             };
+            let source = pipeline::catpaw_output::observe_stream(source, &telemetry);
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
             let context = RecordContext {
                 stats,
@@ -283,6 +299,7 @@ pub async fn chat_completions(
             // 响应正文在记账前抄一份（完整 JSON 文本；序列化失败或调试模式
             // 关着给 None，那一侧少存一份正文不影响明细）
             let raw_response = pipeline::capture_raw_json(&body);
+            let response = pipeline::catpaw_output::json_response(body, &telemetry);
             record_entry(
                 &RecordContext {
                     stats,
@@ -291,7 +308,7 @@ pub async fn chat_completions(
                     model: requested_model.clone(),
                     client_model: client_model.clone(),
                     client_reasoning: client_reasoning.clone(),
-                    status: 200,
+                    status: i64::from(response.status().as_u16()),
                     raw_request,
                     raw_response,
                     // 转发主链路：不是模型测试
@@ -303,7 +320,7 @@ pub async fn chat_completions(
             );
             // 记账已完成：解除断线兜底并注销取消令牌（请求不再在途）
             guard.complete();
-            json_response(body)
+            response
         }
         Err(error) => {
             // headers 还没发出（流式还没开始）→ 直接给 OpenAI 风格错误。

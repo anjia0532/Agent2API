@@ -51,12 +51,16 @@ pub async fn import_account_file(
     payload: &Value,
     name: Option<&str>,
 ) -> Option<Response> {
+    let selected_proxy = payload.get("proxy");
     let file = payload
         .get("authFileContent")
         .and_then(Value::as_str)
         .and_then(|text| serde_json::from_str::<Value>(text).ok());
     let payload = file.as_ref().unwrap_or(payload);
     if payload.get("format").and_then(Value::as_str) != Some(ACCOUNT_FILE_FORMAT) {
+        return None;
+    }
+    if crate::server::core::plugin_host::script::known_provider(provider) {
         return None;
     }
     if payload.get("provider").and_then(Value::as_str) != Some(provider) {
@@ -74,6 +78,9 @@ pub async fn import_account_file(
         return Some(management_error(400, "账号导出文件缺少 id"));
     }
     let mut account = payload.clone();
+    if let Some(proxy) = selected_proxy {
+        account["proxy"] = proxy.clone();
+    }
     if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
         account["name"] = Value::String(name.trim().to_string());
         account["nameCustom"] = Value::Bool(true);

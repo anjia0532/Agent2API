@@ -73,15 +73,17 @@ ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
 RUN { echo '#!/bin/sh -e'; \
       echo 'cd /build/src-tauri'; \
       echo 'if [ "$TARGETARCH" = "arm64" ]; then'; \
-      echo '  cargo build --release -p agent2api-server --target aarch64-unknown-linux-gnu --target-dir /build/target'; \
+      echo '  cargo build --locked --release -p agent2api-server --target aarch64-unknown-linux-gnu --target-dir /build/target'; \
       echo '  cp /build/target/aarch64-unknown-linux-gnu/release/agent2api-server /build/agent2api-server'; \
       echo 'else'; \
-      echo '  cargo build --release -p agent2api-server --target-dir /build/target'; \
+      echo '  cargo build --locked --release -p agent2api-server --target-dir /build/target'; \
       echo '  cp /build/target/release/agent2api-server /build/agent2api-server'; \
       echo 'fi'; \
     } > /build/cargo-build.sh && chmod +x /build/cargo-build.sh
 
 COPY desktop-tauri/src-tauri/Cargo.toml desktop-tauri/src-tauri/Cargo.lock src-tauri/
+# 与桌面端共用 CPU 基线，配置变化也必须使依赖缓存失效。
+COPY desktop-tauri/src-tauri/.cargo/config.toml src-tauri/.cargo/config.toml
 COPY desktop-tauri/src-tauri/server/Cargo.toml src-tauri/server/
 RUN mkdir -p src-tauri/server/src/bin src-tauri/src \
     && echo "" > src-tauri/server/src/lib.rs \
@@ -93,11 +95,6 @@ RUN /build/cargo-build.sh
 
 COPY desktop-tauri/src-tauri/server/src src-tauri/server/src
 COPY desktop-tauri/src-tauri/server/build.rs src-tauri/server/
-# 编译进二进制的静态资源（价格快照等）。`include_str!` 的路径相对源码文件解析：
-# server/src/server/request_stats/pricing.rs 里的
-# include_str!("../../../assets/pricing.json") 指向 server/assets/pricing.json。
-# 漏掉这一行会让镜像构建在**编译期**失败（文件不在就编不过，不是运行时才炸）。
-COPY desktop-tauri/src-tauri/server/assets src-tauri/server/assets
 # ── 为什么构建阶段也要 ui/ ──────────────────────────────────
 # `server/src/server/api/plugin_theme.rs` 用 `include_str!` /
 # `include_bytes!` 把几份静态资源编进二进制（宿主设计令牌、组件库产物、

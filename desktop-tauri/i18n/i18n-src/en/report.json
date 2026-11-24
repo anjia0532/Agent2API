@@ -185,5 +185,13 @@
   "估算成本": "Estimated cost",
   "{n} 条未定价": "{n} unpriced",
   "按挂牌价折算 · {n} 条未定价": "At list price · {n} unpriced",
-  "按挂牌价折算，不是账单": "At list price — not a bill"
+  "按挂牌价折算，不是账单": "At list price — not a bill",
+  "刷新汇率…": "Refreshing exchange rate…",
+  "另有 {n} 次未匹配到定价": "plus {n} requests with unmatched pricing",
+  "按模型官方/自定义单价估算": "Estimated from official/custom model rates",
+  "点击刷新 USD → CNY 汇率（当前 1 USD = ¥{rate}）": "Click to refresh USD → CNY rate (currently 1 USD = ¥{rate})",
+  "约合 ${usd} · 汇率 {rate}": "Approx. ${usd} · Rate {rate}",
+  "货币切换": "Currency",
+  "预估费用": "Estimated cost",
+  "预估费用 {cost}": "Est. cost {cost}"
 }

@@ -185,5 +185,13 @@
   "估算成本": "Custo estimado",
   "{n} 条未定价": "{n} sem preço",
   "按挂牌价折算 · {n} 条未定价": "Preço de tabela · {n} sem preço",
-  "按挂牌价折算，不是账单": "Preço de tabela — não é uma fatura"
+  "按挂牌价折算，不是账单": "Preço de tabela — não é uma fatura",
+  "刷新汇率…": "Atualizando câmbio…",
+  "另有 {n} 次未匹配到定价": "além de {n} sem preço correspondente",
+  "按模型官方/自定义单价估算": "Estimado com base nas tarifas oficiais/personalizadas",
+  "点击刷新 USD → CNY 汇率（当前 1 USD = ¥{rate}）": "Clique para atualizar taxa USD → CNY (atual: 1 USD = ¥{rate})",
+  "约合 ${usd} · 汇率 {rate}": "Aprox. ${usd} · Câmbio {rate}",
+  "货币切换": "Alternar moeda",
+  "预估费用": "Custo estimado",
+  "预估费用 {cost}": "Custo est. {cost}"
 }
