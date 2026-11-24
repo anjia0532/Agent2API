@@ -10,7 +10,8 @@
 //!   · `/api`、`/v1`、`/auth`、`/health` 前缀不进静态服务 —— 静态 fallback
 //!     只接「未注册路由」，但显式挡一道，避免将来某条管理路由改名后
 //!     意外落进静态分支；
-//!   · 注入的桥接脚本只在 index.html 上发生，其它原样透出。
+//!   · 注入只在 HTML 上发生，其它原样透出：`index.html` 拿桥接脚本 +
+//!     子路径前缀，`login.html` / `m.html` 拿子路径前缀（见 `panel_base_script`）。
 //!
 //! ── 缓存 ────────────────────────────────────────────────────
 //! 分两档处理，既保证网页端升级后立即加载新版前端，也兼顾局域网直连的 304 速度：
@@ -38,7 +39,8 @@ const CACHE_CONTROL_ENTRYPOINT: &str = "no-store, no-cache, must-revalidate";
 /// 其余静态资源：每次校验，允许同版本 ETag 304 复用（跨版本由 HTML 注入 `?v=` 破除 CDN 缓存）。
 const CACHE_CONTROL_ASSET: &str = "no-cache, must-revalidate";
 /// 同一路径的正文随客户端是否接受 gzip 而不同，缓存必须按这个头分桶。
-const VARY: &str = "Accept-Encoding";
+/// 注入的前缀也一样：同一份 `login.html` 在不同挂载点下正文不同。
+const VARY: &str = "Accept-Encoding, X-Forwarded-Prefix";
 
 /// 桌面端内置静态资源提供方（直接读取随程序打包的嵌入资源，免去硬盘第二份副本）。
 pub trait EmbeddedUiAssets: Send + Sync {
@@ -67,10 +69,13 @@ pub async fn serve(request: Request<Body>, ui_dir: PathBuf) -> AxumResponse {
         return not_found(request).await;
     }
     let if_none_match = extract_if_none_match(&request);
+    // 面板可能被挂在宿主域名的子路径下（反代转发 `X-Forwarded-Prefix`）。
+    // 页面里那些以 `/` 开头的地址都得跟着挪，否则登录页拉的是宿主自己的接口。
+    let panel_base = crate::server::http::forwarded_prefix(&request);
     let Some(file_path) = resolve_file(&ui_dir, &path) else {
         return not_found(request).await;
     };
-    read_response(&ui_dir, &file_path, if_none_match.as_deref()).await
+    read_response(&ui_dir, &file_path, if_none_match.as_deref(), panel_base.as_deref()).await
 }
 
 /// 静态服务入口（桌面端内嵌资源）：与磁盘路径共享一致的缓存、MIME 与桥接注入语义。
@@ -95,7 +100,8 @@ pub async fn serve_embedded(
         return errors::not_found_response("GET", "static");
     };
     let html_stamp = etag_to_stamp(&etag);
-    let body = prepare_body(bytes, key_path, &|candidates| {
+    let panel_base = crate::server::http::forwarded_prefix(&request);
+    let body = prepare_body(bytes, key_path, panel_base.as_deref(), &|candidates| {
         resolve_embedded_stamp(&*assets, &html_stamp, candidates)
     });
     let mime = mime_of(key_path);
@@ -191,6 +197,7 @@ async fn read_response(
     ui_dir: &Path,
     file_path: &Path,
     if_none_match: Option<&str>,
+    panel_base: Option<&str>,
 ) -> AxumResponse {
     let metadata = match tokio::fs::metadata(file_path).await {
         Ok(metadata) => metadata,
@@ -208,7 +215,7 @@ async fn read_response(
             return errors::not_found_response("GET", "static");
         }
     };
-    let body = prepare_body(bytes, file_path, &|candidates| {
+    let body = prepare_body(bytes, file_path, panel_base, &|candidates| {
         resolve_disk_stamp(ui_dir, file_path, &stamp, candidates)
     });
     let mime = mime_of(file_path);
@@ -241,6 +248,7 @@ fn cache_control_for(entrypoint: bool) -> &'static str {
 fn prepare_body(
     bytes: Vec<u8>,
     path: &Path,
+    panel_base: Option<&str>,
     resolve_stamp: &dyn Fn(&[&str]) -> String,
 ) -> Vec<u8> {
     if !is_html_file(path) {
@@ -253,9 +261,11 @@ fn prepare_body(
         .and_then(|name| name.to_str())
         .is_some_and(|name| name == "index.html");
     if is_index {
-        inject_web_shim(&rewritten)
+        inject_web_shim(&rewritten, panel_base)
     } else {
-        rewritten
+        // 登录页与手机端入口不是 index.html，但它们同样会打 `/api/*`、跳 `/`，
+        // 子路径部署下必须同样知道自己的前缀，否则登录页拉的是宿主的接口。
+        inject_panel_base(&rewritten, panel_base)
     }
 }
 
@@ -658,16 +668,51 @@ fn etag_matches(header: &str, etag: &str) -> bool {
 /// 把网页端桥接注入 index.html：`<head>` 开标签后插一段内联脚本，
 /// 使 `window.workbuddyDesktop` 在所有界面脚本之前就绪
 /// （与桌面壳 bridge.rs 的「页面脚本执行前注入」同一时序保证）。
-fn inject_web_shim(html: &[u8]) -> Vec<u8> {
+fn inject_web_shim(html: &[u8], panel_base: Option<&str>) -> Vec<u8> {
+    let shim = format!("<script>{}</script>", crate::web_shim::shim_js());
+    inject_head(html, &format!("{}{}", panel_base_script(panel_base), shim))
+}
+
+/// 非 index 的页面（`login.html`、`m.html`）只需要知道自己的挂载前缀。
+fn inject_panel_base(html: &[u8], panel_base: Option<&str>) -> Vec<u8> {
+    inject_head(html, &panel_base_script(panel_base))
+}
+
+/// 把一段标签插到 `<head>` 开标签之后；没有 `<head>`（结构被改坏）就追加到末尾兜底。
+fn inject_head(html: &[u8], snippet: &str) -> Vec<u8> {
+    if snippet.is_empty() {
+        return html.to_vec();
+    }
     let Ok(text) = std::str::from_utf8(html) else {
         return html.to_vec();
     };
-    let shim = format!("<script>{}</script>", crate::web_shim::shim_js());
-    match text.replacen("<head>", &format!("<head>{shim}"), 1) {
+    match text.replacen("<head>", &format!("<head>{snippet}"), 1) {
         replaced if replaced != text => replaced.into_bytes(),
-        // 没有 <head>（结构被改坏）也别让面板整页失效：追加到末尾兜底
-        _ => format!("{text}<script>{}</script>", crate::web_shim::shim_js()).into_bytes(),
+        _ => format!("{text}{snippet}").into_bytes(),
     }
+}
+
+/// 子路径部署时，把挂载前缀告诉页面里的脚本。
+///
+/// 反代只把 `/panel/*` 转给本服务时，页面里写死的 `/api/panel/login`、`/?from=login`
+/// 会打到宿主自己的路径上：用户能看到登录页，却永远登不进去。这里把前缀注入进去，
+/// 并顺手把 `fetch` / `XMLHttpRequest` / `EventSource` 以 `/` 开头的地址补上前缀
+/// （`app.js`、`m/mobile.js` 是产物，不必逐个改）。
+///
+/// 没有前缀（直连、docker、反代到根路径）时**什么都不插**，页面字节与原来一致。
+/// `<a href>` 与 `location.href =` 这类顶层导航拦不住，由服务端 302 的 `Location`
+/// 前缀（见 `server::http::panel_boot_redirect`）和页面自己读
+/// `window.__A2A_PANEL_BASE__` 兜底。
+fn panel_base_script(panel_base: Option<&str>) -> String {
+    let Some(base) = panel_base else {
+        return String::new();
+    };
+    if base.is_empty() {
+        return String::new();
+    }
+    format!(
+        r#"<script>window.__A2A_PANEL_BASE__={base:?};(function(){{var P=window.__A2A_PANEL_BASE__;if(!P)return;function fix(u){{if(typeof u!=="string"||u.charAt(0)!=="/"||u.charAt(1)==="/")return u;if(u===P||u.indexOf(P+"/")===0)return u;return P+u;}}var f=window.fetch;if(f){{window.fetch=function(i,o){{if(typeof i==="string")i=fix(i);else if(i&&i.url){{var u=fix(i.url);if(u!==i.url)i=new Request(u,i);}}return f.call(this,i,o);}};}}var o=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){{var a=Array.prototype.slice.call(arguments);a[1]=fix(u);return o.apply(this,a);}};var E=window.EventSource;if(E){{window.EventSource=function(u,c){{return new E(fix(u),c);}};}}}})();</script>"#
+    )
 }
 
 /// 扩展名 → content-type（界面用到的固定集合，其余按二进制流处理）
