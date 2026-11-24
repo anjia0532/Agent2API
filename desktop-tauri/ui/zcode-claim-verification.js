@@ -4,6 +4,8 @@
   const IDLE_MS = 30000;
   const clientId = window.crypto?.randomUUID?.() || `claim-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   let timer = 0;
+  let worker = null;
+  let workerUrl = '';
   let polling = false;
   let stopped = false;
   let generation = 0;
@@ -40,6 +42,29 @@
     if (!stopped) timer = window.setTimeout(() => void poll(), Math.max(delay, nextPollAt - Date.now(), 0));
   }
 
+  /* 后台标签页的主线程定时会被浏览器节流到约一分钟一次；
+     Worker 的 interval 不受同一节流约束，用它保住五秒级心跳。 */
+  function tick() {
+    if (stopped || polling || Date.now() < nextPollAt) return;
+    void poll();
+  }
+
+  function startTicker() {
+    if (worker || typeof Worker === 'undefined') return;
+    try {
+      workerUrl = URL.createObjectURL(new Blob(
+        ['setInterval(function(){postMessage(0)},3000);'],
+        { type: 'text/javascript' },
+      ));
+      worker = new Worker(workerUrl);
+      worker.onmessage = tick;
+    } catch {
+      // Worker 不可用（CSP 禁止 blob 等）时只靠主线程定时。
+      worker = null;
+      workerUrl = '';
+    }
+  }
+
   function accounts() {
     const rows = window.wbApp?.getState?.()?.accounts?.accounts;
     if (!Array.isArray(rows)) return [];
@@ -73,7 +98,8 @@
   function canVerify() {
     if (Date.now() < pausedUntil) return false;
     if (!window.wbAliyunCaptcha?.requestToken || window.wbAliyunCaptcha.isBusy()) return false;
-    if (window.workbuddyDesktop?.platform === 'web' && document.visibilityState !== 'visible') return false;
+    // 实测验证基本无感（无滑块弹窗），后台标签页也允许接任务；个别轮次若真需要
+    // 滑块，后台任务会超时失败，由后续轮次重试。
     return !document.querySelector('[data-slot="dialog-content"][data-open], [data-slot="alert-dialog-content"][data-open], [data-slot="sheet-content"][data-open]');
   }
 
@@ -273,12 +299,15 @@
     stopped = false;
     subscribe();
     schedule(1000);
+    startTicker();
   }
 
   function stop() {
     stopped = true;
     generation++;
     window.clearTimeout(timer);
+    if (worker) { worker.terminate(); worker = null; }
+    if (workerUrl) { URL.revokeObjectURL(workerUrl); workerUrl = ''; }
     const flow = active;
     if (flow) { abort(flow); active = null; }
     publish(null);
