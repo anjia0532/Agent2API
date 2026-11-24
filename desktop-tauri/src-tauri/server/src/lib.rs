@@ -37,9 +37,11 @@ use std::sync::OnceLock;
 
 use tokio::runtime::{Handle, Runtime};
 
-/// 工作线程与阻塞池的栈大小（8 MiB）：
-/// Thin LTO / 调试构建下加载与执行 Wasm 插件会超出默认的 2 MiB 栈空间。
-pub const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+/// 工作线程与阻塞池的栈大小（16 MiB）：
+/// Thin LTO / 调试构建下加载与执行 Wasm 插件会超出默认的 2 MiB 栈空间；
+/// 长上下文大流式请求的 async 状态体同样已在 2 MiB 下观测到栈溢出硬崩
+/// （0xc00000fd，见 PR #583）。16 MiB 只增加虚拟地址预留，物理页按实际使用提交。
+pub const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// 惰性全局运行时：只承接「在非 Tokio 上下文里发起的后台任务」，
 /// 正常路径（handler / 既有任务体内）不会碰到它。
