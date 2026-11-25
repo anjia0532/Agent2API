@@ -789,6 +789,25 @@ impl ForwardStream {
             capture: None,
         }
     }
+
+    /// 给这条翻译流补上「流式响应空闲超时」（设置页「请求超时」第三项）。
+    ///
+    /// 为什么需要单独一个入口：`ForwardStream::new`（无状态 reqwest 路径）在构造
+    /// 时就装了 [`stall::idle_guard`]，而本函数（翻译协议 / 插件会话式转发共用）
+    /// 原先没有 —— 于是**有状态插件（会话式转发）的上游一旦静默**，既有的空闲
+    /// 保护完全不覆盖它：请求会一直挂到客户端自己断开、或插件调用的总超时
+    /// （`wasm/host.rs` 的 3600s）为止。这段时间里它一直占着去重槽位与账号级
+    /// 活跃连接，客户端的重试还会各挂一条 —— 用户侧的表现就是「整个网关不响应」，
+    /// 而进程其实没死（只是每条请求各自挂住）。
+    ///
+    /// 装上之后：相邻两块数据之间超过设定值即判定上游僵死，流以带前缀的错误项
+    /// 收尾（`IDLE_TIMEOUT_PREFIX`），随后槽位与连接随流 drop 释放，别的请求不受影响。
+    pub(super) fn with_stream_idle(mut self, idle: std::time::Duration) -> Self {
+        if let Some(inner) = self.inner.take() {
+            self.inner = Some(stall::idle_guard(inner, idle));
+        }
+        self
+    }
 }
 
 impl Stream for ForwardStream {

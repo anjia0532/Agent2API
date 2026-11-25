@@ -420,6 +420,7 @@ pub fn request_source(
 ///
 /// 为什么字段是「值」而不是引用：`RecordContext` 会被移进响应流，
 /// 而响应流是 `'static`（它要活得比 handler 的栈帧久）。
+#[derive(Clone)]
 pub struct RecordContext {
     /// 统计存储句柄（`Arc` 克隆，与 ServerState 里那份是同一实例）
     pub stats: Arc<RequestStats>,
@@ -854,7 +855,16 @@ pub fn error_response(
 ///
 /// 与 Node 版一致：目录不存在时创建，任何 IO 失败都静默吞掉 ——
 /// 调试落盘是排障辅助，不能因为它失败就让用户的请求失败。
+///
+/// ── 受调试模式开关约束（`config.json` 的 `debugMode`）────────────
+/// 此前这份「最近一次入站请求体」快照与开关无关（`core/debug_traffic` 的模块头
+/// 特意写明三者互不重叠）。问题是它此前是**每条请求同步写一整份 body**：关闭调试
+/// 后仍在写，数据目录又可能在慢速卷上，纯属没有收益的写放大，还占住 handler 线程。
+/// 现在开关关闭时整段跳过（连 `create_dir_all` 都不做）；开启时行为与从前一致。
 pub fn write_debug_files(body: &[u8], method: &str, path: &str, user_agent: &str) {
+    if !crate::server::config::debug_mode_enabled() {
+        return;
+    }
     let dir = config::config_dir().join(DEBUG_DIR);
     if std::fs::create_dir_all(&dir).is_err() {
         return;

@@ -205,7 +205,12 @@ pub async fn responses_endpoint(
             body.len(),
         ),
     );
-    pipeline::write_debug_files(&body, "POST", path, &user_agent);
+    if crate::server::config::debug_mode_enabled() {
+        let debug_body = body.clone();
+        let _ = crate::server::core::blocking::run(move || {
+            pipeline::write_debug_files(&debug_body, "POST", path, &user_agent)
+        }).await;
+    }
     let dedupe_key = pipeline::sha256_hex(&body);
     let raw_request = pipeline::capture_raw_body(&body);
     drop(body);
@@ -432,7 +437,12 @@ pub async fn messages_endpoint(
             body.len(),
         ),
     );
-    pipeline::write_debug_files(&body, "POST", path, &user_agent);
+    if crate::server::config::debug_mode_enabled() {
+        let debug_body = body.clone();
+        let _ = crate::server::core::blocking::run(move || {
+            pipeline::write_debug_files(&debug_body, "POST", path, &user_agent)
+        }).await;
+    }
     let dedupe_key = pipeline::sha256_hex(&body);
     let raw_request = pipeline::capture_raw_body(&body);
     drop(body);

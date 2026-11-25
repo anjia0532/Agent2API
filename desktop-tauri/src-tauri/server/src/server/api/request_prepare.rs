@@ -177,7 +177,29 @@ pub(super) async fn record_started(
     is_test: bool,
 ) {
     // 进行中行写入与调用方创建断线守卫之间不能留下可取消的等待窗口。
-    blocking::in_place(|| {
-        stats.record_started(id, ts, model, client_model, reasoning, source, is_test);
-    });
+    //
+    // ── 为什么是 spawn_blocking + 有界等待（而不是 block_in_place）──────
+    // 存储层是「rusqlite 单连接 + Mutex 串行」（见 `request_stats/sql.rs` 模块头）：
+    // 库文件所在卷的一次慢 fsync 会让持锁任务长时间不放锁。`block_in_place` 会把
+    // 这次慢 IO 压在 tokio worker 线程上，而**后续每个请求的记账都要抢同一把锁**，
+    // 于是「一条请求的库慢」扩散成「所有请求卡在记账」——接口无响应、日志停摆，
+    // 用户看到的就是整体假死。改成 spawn_blocking 后慢 IO 只占阻塞池里的一个任务；
+    // 再给这次等待加上限（[`STATS_WRITE_WAIT_MS`]），超时即放弃**本条**记账：
+    // 单条请求的统计缺失（收尾会走 `insert_request` 兜底插入终态行）远好于全局假死。
+    let id = id.to_string();
+    let model = model.to_string();
+    let client_model = client_model.to_string();
+    let reasoning = reasoning.to_string();
+    let source = source.clone();
+    let wrote = tokio::time::timeout(
+        std::time::Duration::from_millis(crate::server::request_stats::WRITE_WAIT_MS),
+        blocking::run(move || stats.record_started(&id, ts, &model, &client_model, &reasoning, &source, is_test)),
+    )
+    .await
+    .ok()
+    .and_then(|result| result.ok());
+    if wrote.is_none() {
+        // 只打控制台：这里绝不能走 logging::log —— 那条路也要写同一个库。
+        eprintln!("[Stats] 进行中行写入超时或失败，已跳过（不影响本次转发）");
+    }
 }

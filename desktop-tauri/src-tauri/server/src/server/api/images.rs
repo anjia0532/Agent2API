@@ -458,12 +458,14 @@ pub(super) async fn execute_with_telemetry(
     }
     let raw = serde_json::to_vec(&payload)
         .map_err(|_| GatewayError::bad_request("图片请求无法序列化"))?;
-    pipeline::write_debug_files(
-        &raw,
-        "POST",
-        operation.path(),
-        &pipeline::user_agent_of(&headers),
-    );
+    if crate::server::config::debug_mode_enabled() {
+        let debug_raw = raw.clone();
+        let debug_path = operation.path().to_string();
+        let debug_ua = pipeline::user_agent_of(&headers);
+        let _ = crate::server::core::blocking::run(move || {
+            pipeline::write_debug_files(&debug_raw, "POST", &debug_path, &debug_ua)
+        }).await;
+    }
     let id = telemetry.id();
     super::request_prepare::record_started(
         state.request_stats(),

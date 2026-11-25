@@ -120,8 +120,16 @@ pub async fn chat_completions(
     let dedupe_key = pipeline::sha256_hex(&body);
     let raw_request = pipeline::capture_raw_body(&body);
 
-    // ③ 调试落盘：保存最近一次入站请求体，供重放分析（覆盖写）
-    write_debug_files(&body, method, path, &user_agent);
+    // ③ 调试落盘：保存最近一次入站请求体，供重放分析（覆盖写）。
+    //    关闭调试模式时整段跳过；开启时丢到阻塞池执行 —— 慢速数据卷上的这次写
+    //    不该占住处理请求的 worker 线程。
+    if crate::server::config::debug_mode_enabled() {
+        let debug_body = body.clone();
+        let debug_ua = user_agent.clone();
+        let _ = crate::server::core::blocking::run(move || {
+            write_debug_files(&debug_body, method, path, &debug_ua)
+        }).await;
+    }
     drop(body);
 
     // ④ 模型路由走公共管道（默认模型回落 / 别名映射 / 目录校验，

@@ -727,6 +727,17 @@ pub(super) fn insert_started_request(
     if existing > 0 {
         return Ok(false);
     }
+    // 终态先于「进行中」到达时（记账已改为异步投递，两者不再有顺序保证），
+    // 直接跳过而不是再插一条 status=0 的行：同一 id 出现两行会让列表里多出一条
+    // 永远收不了尾的在途记录，而真正的那条终态行仍在，信息不丢。
+    let terminal: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM requests WHERE id = ?1 AND status <> 0",
+        params![id],
+        |row| row.get(0),
+    )?;
+    if terminal > 0 {
+        return Ok(false);
+    }
     // client_reasoning 随首发写入：下游等级在请求开始时就定稿了（与 client_model
     // 同一时刻、同一来源），进行中行就能显示「请求的什么(等级)」
     // is_test 同样随首发写入：来源是入口就知道的事实，等收尾再补会让「进行中」

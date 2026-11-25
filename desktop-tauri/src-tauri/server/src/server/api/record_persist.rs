@@ -41,7 +41,23 @@ pub(super) fn stored_sensitive_hits(list: &[usage::SensitiveHit]) -> Vec<Sensiti
 }
 
 pub fn record_entry(context: &RecordContext, fallback_error: Option<String>) {
-    crate::server::core::blocking::in_place(|| persist(context, fallback_error));
+    // ── 终态记账改为「投递后不等待」──────────────────────────────
+    // 与 `record_started` 同一理由（见 `request_stats::WRITE_WAIT_MS`）：记账走
+    // 「单连接 + Mutex」，库慢时不能把调用方一起拖住 —— 这里的调用方经常是
+    // **响应流结束**或**请求 handler 收尾**，一旦被拖住就是接口整体无响应。
+    // 投递到后台任务并给一次有界等待：超时即放弃这条终态记录，请求本身不受影响。
+    //
+    // 顺序保证：终态先于「进行中行」到达时，收尾会直接 INSERT 一条终态行；
+    // 随后的 `insert_started_request` 见到非 0 行会跳过（见那个函数的说明），
+    // 不会把终态改回「进行中」。
+    let context = context.clone();
+    crate::spawn_task(async move {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(crate::server::request_stats::WRITE_WAIT_MS),
+            crate::server::core::blocking::run(move || persist(&context, fallback_error)),
+        )
+        .await;
+    });
 }
 
 fn persist(context: &RecordContext, fallback_error: Option<String>) {

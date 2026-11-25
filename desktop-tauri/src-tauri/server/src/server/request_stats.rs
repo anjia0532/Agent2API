@@ -99,6 +99,18 @@ mod sql;
 mod tests;
 
 pub use source::{ApiKeyIdentity, RequestSource};
+
+/// 记账写入的等待上限（毫秒）。
+///
+/// 背景：存储层是「rusqlite 单连接 + Mutex 串行」（见本文件模块头与 `sql.rs`），
+/// 库文件所在卷的一次慢 fsync 会让持锁任务长时间不放锁，而**每个请求的记账都要
+/// 抢同一把锁**。调用点因此把记账放进 `spawn_blocking` 并给这次等待加上限：
+/// 到点即放弃**本条**记账（收尾路径会用 `insert_request` 兜底插入终态行），
+/// 不让一条请求的库慢扩散成所有请求卡在记账 —— 那正是用户看到的「整体假死」。
+///
+/// 取值远大于正常库写入耗时（本地盘毫秒级），只用于兜住「存储卷卡死」这种异常。
+pub(crate) const WRITE_WAIT_MS: u64 = 10_000;
+
 pub fn request_date_bounds(start: NaiveDate, end: NaiveDate) -> Option<(i64, i64)> {
     let next = end.succ_opt()?;
     Some((clock::local_midnight_ms(start), clock::local_midnight_ms(next)))

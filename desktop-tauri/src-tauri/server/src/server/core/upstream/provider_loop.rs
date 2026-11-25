@@ -2424,13 +2424,21 @@ async fn attempt_stateful(
             }
             let outcome = match outcome {
                 ForwardOutcome::Stream { status, stream } => {
+                    // 会话式转发的空闲超时：这条流走 `from_translated`（不含
+                    // `new` 里那道 stall 守卫），所以在这里补上，口径与无状态
+                    // 路径一致（设置页「流式响应空闲超时」）。没有它，上游静默
+                    // 会把这条请求挂到客户端断开/插件总超时，期间一直占着去重
+                    // 槽位与账号连接。
+                    let idle = std::time::Duration::from_millis(
+                        crate::server::config::timeout_settings().stream_idle_ms(),
+                    );
                     return Ok(ForwardOutcome::Stream {
                         status,
                         stream: Box::new(super::ForwardStream::from_translated(
                             Box::pin(stream), slot.take(), connections.handoff(),
                             ctx.telemetry.clone(),
                             response_policy,
-                        )),
+                        ).with_stream_idle(idle)),
                     });
                 }
                 ForwardOutcome::Completion { mut body } if response_policy.rewrite.is_some() => {
