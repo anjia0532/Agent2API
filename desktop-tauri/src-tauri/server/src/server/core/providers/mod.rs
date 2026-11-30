@@ -497,6 +497,9 @@ pub fn label_of(id: &str) -> String {
 }
 
 fn label_of_uncached(id: &str) -> String {
+    if id == "local-direct" {
+        return "本机直连".to_string();
+    }
     if id.starts_with(crate::server::core::custom_providers::ID_PREFIX) {
         if let Some(label) = crate::server::core::custom_providers::label_of(id) {
             return label;

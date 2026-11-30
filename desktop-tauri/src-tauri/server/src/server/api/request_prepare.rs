@@ -173,6 +173,7 @@ pub(super) async fn record_started(
     model: &str,
     client_model: &str,
     reasoning: &str,
+    client_protocol: &str,
     source: &RequestSource,
     is_test: bool,
 ) {
@@ -190,10 +191,11 @@ pub(super) async fn record_started(
     let model = model.to_string();
     let client_model = client_model.to_string();
     let reasoning = reasoning.to_string();
+    let client_protocol = client_protocol.to_string();
     let source = source.clone();
     let wrote = tokio::time::timeout(
         std::time::Duration::from_millis(crate::server::request_stats::WRITE_WAIT_MS),
-        blocking::run(move || stats.record_started(&id, ts, &model, &client_model, &reasoning, &source, is_test)),
+        blocking::run(move || stats.record_started(&id, ts, &model, &client_model, &reasoning, &client_protocol, &source, is_test)),
     )
     .await
     .ok()

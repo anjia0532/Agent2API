@@ -147,6 +147,7 @@ mod tests {
             model,
             client_model,
             "",
+            "",
             &RequestSource::default(),
             false,
         );
@@ -157,6 +158,7 @@ mod tests {
             account_name: "mojie126".to_string(),
             upstream_model: model.to_string(),
             upstream_reasoning: String::new(),
+            upstream_protocol: String::new(),
             attempts: 1,
             first_response_ms: None,
             phase: "streaming".to_string(),
@@ -164,6 +166,7 @@ mod tests {
             attempt_details: Vec::new(),
             route: None,
             sensitive_hits: Vec::new(),
+            privacy_hits: Vec::new(),
         });
     }
 
@@ -245,6 +248,7 @@ mod tests {
                 account_name: "mojie126".to_string(),
                 upstream_model: "deepseek-v4.1-flash".to_string(),
                 upstream_reasoning: String::new(),
+                upstream_protocol: String::new(),
                 attempts: 1,
                 first_response_ms: None,
                 phase: "streaming".to_string(),
@@ -252,6 +256,7 @@ mod tests {
                 attempt_details: Vec::new(),
                 route: Some(json!({ "accountId": "acct-trae" })),
                 sensitive_hits: Vec::new(),
+                privacy_hits: Vec::new(),
             },
         );
         for model in ["DeepSeek-V4.1-Flash(low)", "deepseek-v4.1-flash"] {

@@ -267,6 +267,8 @@ pub struct TelemetrySnapshot {
     /// `outbound_reasoning` 返回 None）、「关闭思考」档被注入闸拦下。
     /// 请求日志的模型列用它给上游模型名带 `(等级)` 后缀。
     pub upstream_reasoning: String,
+    /// 实际发给上游的协议（空串 = 尚未选定上游或转发前已失败）。
+    pub upstream_protocol: String,
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub total_tokens: i64,
@@ -332,6 +334,8 @@ pub struct TelemetrySnapshot {
     /// 见 `payload::send_body` 的说明：跨家降级时每个在范围内的家各处理一次，
     /// 合并计数才是「这次请求命中了什么」的正确读数。
     pub sensitive_hits: Vec<SensitiveHit>,
+    pub privacy_hits: Vec<PrivacyHit>,
+    pub privacy_reversible: bool,
     /// **每一次上游尝试的明细**（按发生顺序，与账号轮换链一一对应）。
     ///
     /// ── 为什么需要它（Agent2API 请求日志改造）───────────────────
@@ -372,6 +376,36 @@ pub struct SensitiveHit {
     pub word: String,
     /// 本次请求里命中的次数
     pub count: i64,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PrivacyHit {
+    pub kind: String,
+    pub count: i64,
+    pub action: String,
+    #[serde(default)]
+    pub restored: i64,
+}
+
+/// 把下游 / 上游协议标识归一到统一字面量，便于判定是否发生协议转换。
+pub fn normalize_protocol(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "" => String::new(),
+        "chat" | "chat_completions" | "openai_chat" | "openai"
+        | "/chat/completions" | "/v1/chat/completions" => "chat_completions".to_string(),
+        "responses" | "openai_responses" | "/responses" | "/v1/responses" => "responses".to_string(),
+        "anthropic" | "messages" | "anthropic_messages" | "/messages" | "/v1/messages" => "anthropic".to_string(),
+        "gemini" | "antigravity_gemini" | ":generatecontent" | ":streamgeneratecontent" => "gemini".to_string(),
+        "images_generations" | "image_generations" | "/images/generations" | "/v1/images/generations" => "images_generations".to_string(),
+        "images_edits" | "image_edits" | "/images/edits" | "/v1/images/edits" => "images_edits".to_string(),
+        "images" | "openai_images" | "/images" => "images".to_string(),
+        "claude_cli" => "claude_cli".to_string(),
+        "ai_sdk_ndjson" => "ai_sdk_ndjson".to_string(),
+        "chatglm_snapshot" => "chatglm_snapshot".to_string(),
+        "proprietary" => "proprietary".to_string(),
+        _ => trimmed,
+    }
 }
 
 /// 按字符截断（超出部分用 `…` 收尾）。
@@ -431,6 +465,7 @@ struct LiveStamp {
     account_name: String,
     upstream_model: String,
     upstream_reasoning: String,
+    upstream_protocol: String,
     attempts: i64,
     /// 首响的**绝对时刻**（与快照同形，转换在 api 层做）
     first_response_at: Option<i64>,
@@ -447,6 +482,7 @@ struct LiveStamp {
     last_finished_at: Option<i64>,
     route_revision: u64,
     sensitive: usize,
+    privacy: usize,
 }
 
 impl LiveStamp {
@@ -458,6 +494,7 @@ impl LiveStamp {
             account_name: snapshot.account_name.clone(),
             upstream_model: snapshot.upstream_model.clone(),
             upstream_reasoning: snapshot.upstream_reasoning.clone(),
+            upstream_protocol: snapshot.upstream_protocol.clone(),
             attempts: snapshot.attempts,
             first_response_at: snapshot.first_response_at,
             phase: snapshot.phase,
@@ -470,6 +507,7 @@ impl LiveStamp {
             last_finished_at: last.and_then(|item| item.finished_at),
             route_revision: snapshot.route_revision,
             sensitive: snapshot.sensitive_hits.len(),
+            privacy: snapshot.privacy_hits.len(),
         }
     }
 }
@@ -744,6 +782,7 @@ impl RequestTelemetry {
         guard.attempts += 1;
         guard.account_id = account_id.unwrap_or("").to_string();
         guard.account_name = account_name.to_string();
+        guard.upstream_protocol.clear();
         if !provider.is_empty() {
             guard.provider = Some(provider.to_string());
         }
@@ -939,6 +978,27 @@ impl RequestTelemetry {
         self.flush_live(&guard);
     }
 
+    /// 记录「这一次尝试实际发给上游的协议」（覆盖式，最后一次为准）。
+    pub fn note_upstream_protocol(&self, protocol: &str) {
+        let normalized = normalize_protocol(protocol);
+        if normalized.is_empty() {
+            return;
+        }
+        let mut guard = self.lock();
+        if guard.upstream_protocol != normalized {
+            guard.upstream_protocol = normalized;
+            self.flush_live(&guard);
+        }
+    }
+
+    pub fn clear_upstream_protocol(&self) {
+        let mut guard = self.lock();
+        if !guard.upstream_protocol.is_empty() {
+            guard.upstream_protocol.clear();
+            self.flush_live(&guard);
+        }
+    }
+
     /// 上报一次 usage（覆盖式，最后一次为准；字段名兼容见 `extract_usage`）。
     ///
     /// **不做在途回写**：进行中行在前端不显示用量（`usageCell` 对进行中的行给空），
@@ -1035,7 +1095,67 @@ impl RequestTelemetry {
             }
         }
         // 在途回写：脱敏命中在发送体处理那一刻就有值，不必等收尾
-        // （「敏」那枚标签因此能在转发期间就出现）
+        // （「替换」那枚标签因此能在转发期间就出现）
+        self.flush_live(&guard);
+    }
+
+    pub fn note_privacy_hits(&self, records: &[crate::server::core::privacy::PrivacyHitRecord]) {
+        if records.is_empty() {
+            return;
+        }
+        let mut guard = self.lock();
+        for rec in records {
+            let action = rec.action.as_str();
+            let count = rec.count as i64;
+            match guard
+                .privacy_hits
+                .iter_mut()
+                .find(|hit| hit.kind == rec.kind && hit.action == action)
+            {
+                Some(hit) => hit.count += count,
+                None => guard.privacy_hits.push(PrivacyHit {
+                    kind: rec.kind.clone(),
+                    count,
+                    action: action.to_string(),
+                    restored: 0,
+                }),
+            }
+        }
+        self.flush_live(&guard);
+    }
+
+    pub fn mark_privacy_reversible(&self) {
+        let mut guard = self.lock();
+        guard.privacy_reversible = true;
+    }
+
+    pub fn needs_privacy_restore(&self) -> bool {
+        self.lock().privacy_reversible
+    }
+
+    pub fn note_privacy_restored(&self, restored: &[(String, usize)]) {
+        if restored.is_empty() {
+            return;
+        }
+        let mut guard = self.lock();
+        for (kind, count) in restored {
+            let add = *count as i64;
+            let idx = guard
+                .privacy_hits
+                .iter()
+                .position(|hit| hit.kind == *kind && hit.action == "mask")
+                .or_else(|| guard.privacy_hits.iter().position(|hit| hit.kind == *kind));
+            if let Some(idx) = idx {
+                guard.privacy_hits[idx].restored += add;
+            } else {
+                guard.privacy_hits.push(PrivacyHit {
+                    kind: kind.clone(),
+                    count: 0,
+                    action: "mask".to_string(),
+                    restored: add,
+                });
+            }
+        }
         self.flush_live(&guard);
     }
 
