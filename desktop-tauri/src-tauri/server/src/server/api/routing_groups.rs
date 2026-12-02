@@ -129,7 +129,7 @@ fn preview_json(state: &ServerState, payload: Preview) -> Value {
     let limiter = candidates.iter().filter(|account| crate::server::core::limiter::evaluate::blocked(account, &keys.for_account(account), &facts, &counters, now))
         .map(routing_groups::attempt_key).collect();
     let meta = routing::PlanMeta { strategy: settings.strategy, sunk: &sunk, resting: &resting, open: &open,
-        limiter_blocked: &limiter, cursor: None, provider_cursors: None, sticky_account: None,
+        limiter_blocked: &limiter, cursor: None, lru_first: None, provider_cursors: None, sticky_account: None,
         sticky_beats_order: settings.priority.sticky_beats_order() };
     let mut plan = routing::plan_route(&candidates, &keys, &counts, &[], now, &meta);
     if payload.fail_first {

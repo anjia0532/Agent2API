@@ -101,6 +101,22 @@ pub(super) struct RouteState {
     deprioritized_strikes: Mutex<HashMap<String, (i64, u64)>>,
     /// 熔断：账号 id → 状态
     breaker: Mutex<HashMap<String, BreakerEntry>>,
+    /// 最近最少访问（LRU）：`模型键\u{1}账号 id → 最近一次被选中的序号`。
+    ///
+    /// ── 为什么负载均衡不再靠游标（2026-12-02）─────────────────
+    /// 旧实现是「游标 + 取模」定位起点：游标原子递增，看起来是轮流，但**首轮
+    /// 请求没有粘性**时代价暴露 —— 一旦候选顺序稳定（同一模型的账号集合不变），
+    /// 位次序列在管理端看起来就是「总是从第一个开始」，而 429 换号、并发排队
+    /// 让游标与实际落点脱节之后更明显（用户实测：明明选了负载均衡，几乎条条
+    /// 命中第一个）。
+    ///
+    /// 换成「最久没被用过」优先：谁最后被用过，谁就排后面。不需要客户端配合、
+    /// 不依赖候选长度不变，一条请求用过一次就把自己推到队尾 —— 这就是「摊开」。
+    /// 序号用**单调计数器**而不是时间戳：同一毫秒的并发请求也能分出先后，
+    /// 不会因为时钟精度退化成「按优先级回到第一个」。
+    last_used: Mutex<HashMap<String, u64>>,
+    /// LRU 序号发号器（见 `last_used`）。
+    use_seq: std::sync::atomic::AtomicU64,
 }
 
 /// 粘性 / 垫底 / 退避的快照（选路纯函数的输入）。
@@ -160,6 +176,49 @@ impl RouteState {
             return format!("id:{explicit}");
         }
         Self::content_conversation_key(body)
+    }
+
+    /// **粘性**用的会话键：显式标识照旧，内容哈希**只认续轮**。
+    ///
+    /// ── 为什么内容哈希不能无条件当粘性键（2026-12-02 修）────────────
+    /// 内容哈希是「模型 + 首条用户消息」的推断（见 [`Self::content_conversation_key`]）。
+    /// 首轮请求（`messages` 里还没有 assistant 回复）用同一个开头是**常态**：
+    /// 同一模板的 Agent 客户端、同一句提示词、甚至同一条命令重复执行，首条用户
+    /// 消息逐字相同 —— 它们全都会落到同一个粘性键上。于是「会话粘滞=自动」的
+    /// 默认配置下，负载均衡（`rotate`）对这些请求永远从第一次选中的那个账号开始，
+    /// 表现就是「明明没开会话粘滞，却总是命中第一个」。
+    ///
+    /// 判据：只有请求里**已经有 assistant 回复**（多轮续聊）才认这个推断键。
+    /// 那正是「同一段对话的后续轮次」唯一的字节级证据；首轮不粘，让负载均衡
+    /// 真正按位次摊开。显式标识（`AH-Thread-Id` / `prompt_cache_key` / Codex
+    /// 会话头等）是客户端给的权威值，首轮照样粘 —— 它们不会跨会话撞键。
+    ///
+    /// 空串 = 这一请求**不参与粘性**（调用方按「不粘」处理，与既有的空键口径一致）。
+    pub(super) fn sticky_key(headers: &HeaderMap, body: &serde_json::Value) -> String {
+        if let Some(explicit) = Self::explicit_conversation_id(headers, body)
+            .filter(|value| value.chars().count() <= Self::EXPLICIT_ID_MAX_CHARS)
+        {
+            return format!("id:{explicit}");
+        }
+        if !Self::looks_like_continuation(body) {
+            return String::new();
+        }
+        Self::content_conversation_key(body)
+    }
+
+    /// 请求里是否已有 assistant 回复（= 同一段对话的续轮）。
+    ///
+    /// 只认 `messages[].role == "assistant"`；`input` / `contents` 等别的协议形状
+    /// 一律按「无法判断」处理，返回 false —— 宁可让负载均衡多摊一次，也不要把
+    /// 「看起来像」的请求钉死在一个账号上。
+    fn looks_like_continuation(body: &serde_json::Value) -> bool {
+        body.get("messages")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message.get("role").and_then(serde_json::Value::as_str) == Some("assistant")
+                })
+            })
     }
 
     /// 内容哈希兜底（上游原实现，逐字保留）：模型 + 首条用户消息（截断 4KB）。
@@ -390,6 +449,10 @@ impl RouteState {
     ///
     /// 只存计数后，取模只发生一次、只在一把尺子上，候选数怎么变都是均匀轮转；
     /// 候选数恒定的场景下序列与旧实现逐位相同（`0,1,…,len-1,0,…`）。
+    ///
+    /// ⚠️ 2026-12-02 起**负载均衡不再用它**（改按最近最少访问，见 [`Self::lru_take`]）；
+    /// 保留是因为「按位次轮转」这个读数仍被单测与排障脚本用来复现旧行为。
+    #[allow(dead_code)]
     pub(super) fn rotate_take(&self, model_key: &str) -> usize {
         let Ok(mut table) = self.cursors.lock() else {
             return 0;
@@ -668,6 +731,40 @@ impl RouteState {
         table.remove(account_id).is_some()
     }
 
+    /// 按「最近最少访问」从候选里挑一个并**当场记账**（同一把锁内完成）。
+    ///
+    /// 返回 `None` = 没有候选 / 锁中毒 —— 调用方按原顺序走，不阻塞选路。
+    ///
+    /// 记账必须在锁内：旧游标靠原子递增保证「并发请求不会同时选中同一个起点」，
+    /// 换成 LRU 之后这层保证得在这里补回来，否则一波并发会全部挑中同一个
+    /// 「最久没用」的账号，把它一次压满。
+    pub(super) fn lru_take(&self, model: &str, candidates: &[String]) -> Option<String> {
+        let Ok(mut table) = self.last_used.lock() else { return None };
+        let mut best: Option<(String, u64)> = None;
+        for id in candidates {
+            let seq = table.get(&Self::lru_key(model, id)).copied().unwrap_or(0);
+            // 严格小于才替换：`candidates` 本身按优先级排过，序号相同的
+            // （都是「从没用过」）保留优先级最前的那个作为兜底顺序。
+            if best.as_ref().is_some_and(|(_, best_seq)| *best_seq <= seq) { continue; }
+            best = Some((id.clone(), seq));
+        }
+        let (id, _) = best?;
+        let next = self.use_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed).saturating_add(1);
+        // 只在选路路径上裁剪：超过上限就丢掉序号最小（最久没用）的一条，
+        // 够用的规模下永不触发，长期运行也不会无限增长。
+        if table.len() >= 10_000 {
+            if let Some(oldest) = table.iter().min_by_key(|(_, seq)| **seq).map(|(key, _)| key.clone()) {
+                table.remove(&oldest);
+            }
+        }
+        table.insert(Self::lru_key(model, &id), next);
+        Some(id)
+    }
+
+    fn lru_key(model: &str, account: &str) -> String {
+        format!("{model}\u{1}{account}")
+    }
+
     /// 选路快照：粘性命中 + 沉底 / 休息 / 熔断三张表（一次取齐）。
     pub(super) fn snapshot(&self, conv_key: &str, now: i64, ttl_ms: i64) -> RouteSnapshot {
         self.snapshot_for_model(conv_key, "", now, ttl_ms)
@@ -758,6 +855,39 @@ mod tests {
         json!({ "model": "m", "messages": [{ "role": "user", "content": "hello" }] })
     }
 
+    /// 粘性键：内容哈希**只认续轮**，首轮不粘。
+    ///
+    /// 钉的是这个缺陷：负载均衡（`rotate`）下「没开会话粘滞却总是命中第一个」。
+    /// 根因是首轮请求的内容哈希相同 ⇒ 所有会话共用一把粘性键 ⇒ 永远从第一次
+    /// 选中的账号开始（见 `RouteState::sticky_key` 的说明）。
+    #[test]
+    fn the_content_hash_only_binds_on_continuation_turns() {
+        // 首轮（只有一条 user 消息）：不参与粘性
+        let first = chat_body();
+        assert_eq!(RouteState::sticky_key(&HeaderMap::new(), &first), "");
+        // 续轮（已有 assistant 回复）：正常给出内容哈希键，且与展示键一致
+        let continuation = json!({ "model": "m", "messages": [
+            { "role": "user", "content": "hello" },
+            { "role": "assistant", "content": "hi" },
+            { "role": "user", "content": "again" },
+        ] });
+        let sticky = RouteState::sticky_key(&HeaderMap::new(), &continuation);
+        assert_eq!(sticky.len(), 16);
+        assert_eq!(sticky, RouteState::conversation_key(&HeaderMap::new(), &continuation));
+        // 首轮也有展示键（界面按会话分组要用），只是不拿来粘
+        assert_ne!(RouteState::conversation_key(&HeaderMap::new(), &first), "");
+    }
+
+    /// 显式会话标识首轮照样粘：那是客户端给的权威值，不会跨会话撞键。
+    #[test]
+    fn an_explicit_id_still_binds_on_the_first_turn() {
+        let body = chat_body();
+        assert_eq!(
+            RouteState::sticky_key(&headers(&[("ah-thread-id", "thread-abc")]), &body),
+            "id:thread-abc"
+        );
+    }
+
     /// 显式标识优先于内容哈希：同一个 body，只差一个头，必须落在两个键上。
     #[test]
     fn an_explicit_id_beats_the_content_hash() {
@@ -829,6 +959,29 @@ mod tests {
         let key = RouteState::conversation_key(&HeaderMap::new(), &body);
         assert!(!key.starts_with("id:"));
         assert_eq!(key.len(), 16);
+    }
+
+    /// 负载均衡的落点：最近最少访问 —— 连续几次都该换人，绝不重复队首。
+    ///
+    /// 钉的是「选了负载均衡却总命中第一个」这个现象：旧实现的起点是
+    /// `游标 % 候选数`，候选顺序稳定时管理端看到的就是固定序列；LRU 用过的
+    /// 账号序号立刻变新，所以下一条必然落到别人头上。
+    #[test]
+    fn lru_take_cycles_through_every_candidate_before_repeating() {
+        let state = RouteState::new();
+        let candidates: Vec<String> = ["a", "b", "c"].iter().map(|id| id.to_string()).collect();
+        let picks: Vec<String> = (0..6)
+            .map(|_| state.lru_take("m", &candidates).expect("有候选就该选出人"))
+            .collect();
+        // 前三个必须各不相同（三个号都轮到过一次），后三个再来一轮
+        assert_eq!(picks[..3].iter().collect::<std::collections::HashSet<_>>().len(), 3);
+        assert_eq!(picks[3..].iter().collect::<std::collections::HashSet<_>>().len(), 3);
+        assert_ne!(picks[0], picks[1]);
+        assert_ne!(picks[1], picks[2]);
+        // 模型不同则另算一套：新模型的候选都算「没用过」，仍按传入顺序兜底
+        assert_eq!(state.lru_take("other", &candidates).as_deref(), Some("a"));
+        // 空候选：不记账、不 panic
+        assert!(state.lru_take("m", &[]).is_none());
     }
 
     /// 游标存的是**单调计数**，取模由调用方做 —— 两个模数不一致时也不会重复选。

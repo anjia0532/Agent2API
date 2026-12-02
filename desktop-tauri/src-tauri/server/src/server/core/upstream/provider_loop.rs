@@ -667,9 +667,14 @@ async fn attempt_queue(
     // 只用这一个键 —— 429 顺延的后续选路查的是同一个会话，粘住的账号失败后
     // 同样顺延（粘性不等于无条件）。
     let conv_key = super::route_state::RouteState::conversation_key(ctx.client_headers, &ctx.body);
+    // 参与**选路与粘性**的键（`sticky_key`）：显式会话标识照旧；内容哈希只在
+    // 「已经有 assistant 回复」的续轮上生效 —— 首轮请求不粘，否则所有首条用户
+    // 消息相同的新会话会共用同一个键，负载均衡就变成「永远命中第一个」。
+    // `conv_key` 仍保留给界面（`sessionId` 分组、进程内的会话展示）。
+    let sticky_key = super::route_state::RouteState::sticky_key(ctx.client_headers, &ctx.body);
     let sticky_generation = service.route.sticky_generation();
     let sticky = super::error_policy_finish::StickyContext {
-        key: &conv_key,
+        key: &sticky_key,
         model: &model,
         generation: sticky_generation,
     };
@@ -755,7 +760,7 @@ async fn attempt_queue(
         }
         let mut target = super::account_admission::select(
             service, provider_ids, &cooldown_keys, &tried_ids, ctx.pinned_account,
-            &conv_key, &ctx.routing, connections, ctx.telemetry,
+            &sticky_key, &ctx.routing, connections, ctx.telemetry,
         ).await?;
         if let Some(override_proxy) = ctx.proxy_override {
             target.proxy = override_proxy.clone();
@@ -810,7 +815,7 @@ async fn attempt_queue(
                             .map(|account| cooldown_keys.for_account(account))
                             .unwrap_or_else(|| cooldown_keys.for_provider(&failed_target.provider));
                         service.route.sticky_bind(
-                            &conv_key, &model, &attempt_key, sticky_source, logging::now_ms(),
+                            &sticky_key, &model, &attempt_key, sticky_source, logging::now_ms(),
                             ctx.routing.settings.sticky.ttl_ms().unwrap_or(0), sticky_generation,
                         );
                         service.route.backoff_clear(account_id);
@@ -899,7 +904,7 @@ async fn attempt_queue(
                             .map(|account| cooldown_keys.for_account(account))
                             .unwrap_or_else(|| cooldown_keys.for_provider(provider_id));
                         service.route.sticky_bind(
-                            &conv_key, &model, &attempt_key, sticky_source, logging::now_ms(),
+                            &sticky_key, &model, &attempt_key, sticky_source, logging::now_ms(),
                             ctx.routing.settings.sticky.ttl_ms().unwrap_or(0), sticky_generation,
                         );
                         service.route.backoff_clear(account_id);
@@ -1464,11 +1469,11 @@ async fn attempt_queue(
                     }
                     if let (Some(_ttl), true, Some(_)) = (
                         route_settings.sticky.ttl_ms(),
-                        !conv_key.is_empty(),
+                        !sticky_key.is_empty(),
                         target.account_id.as_deref(),
                     ) {
                         service.route.sticky_bind(
-                            &conv_key, &model, &attempt_key, sticky_source,
+                            &sticky_key, &model, &attempt_key, sticky_source,
                             logging::now_ms(), route_settings.sticky.ttl_ms().unwrap_or(0),
                             sticky_generation,
                         );
@@ -1765,6 +1770,39 @@ async fn attempt_queue(
                 let body = json!({ "code": if is_quota { "quota_exhausted" } else { "content_blocked" }, "message": message });
                 let decision = super::error_policy::decide_with(&budget.policy, provider_id, &wire_model, &class,
                     if is_quota { 429 } else { 502 }, &body, false, false);
+                let mut error = super::error_policy::classified_error(&class, &body);
+                super::error_policy::attach(&mut error, &decision);
+                ctx.telemetry.finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
+                if super::error_policy_finish::finish_failure(service, ctx, provider_ids, &cooldown_keys,
+                    &target, &mut error, &mut tried_ids, &mut switches_left, switch_total, sticky) {
+                    last_error = Some(error); continue 'accounts;
+                }
+                return Err(error);
+            }
+            Gate::Held(head)
+        } else if response_protocol == crate::server::core::providers::adapter::UpstreamResponse::Chat
+            && response.status().is_success()
+        {
+            // ── 廉价首帧门控：HTTP 200 也可能是**流内错误**（2026-12-02）───
+            // 有的上游把失败包成 200 + 一帧 `data: {"error":…}`（实测 WPS 灵犀：
+            // 「灵犀流内错误：AI服务异常」）。只看状态码这是一次假成功：编排层
+            // 不换家，客户端报错后自己重试，重试再撞同一个账号 —— 用户看到的就是
+            // 「一直重试、死活不换模型」。
+            //
+            // 这里只在**下发任何字节之前**多读一帧（首帧本来就要读进来，正常答复
+            // 的流式体验不受影响）；命中错误帧就按失败分类走同一条顺延路径。
+            // 读不出结论一律放行（fail-open，同 `refusal` 模块的口径）。
+            let head = refusal::hold_first_frame(response).await;
+            let text = String::from_utf8_lossy(&head.buffered);
+            if let Some(found) = refusal::scan_in_band_error(&text) {
+                let status = found.status.unwrap_or(502);
+                let class = UpstreamErrorClass::Fatal {
+                    status, message: found.message.clone(), upstream_code: None,
+                };
+                let body = json!({ "code": found.code.clone().unwrap_or_else(|| "upstream_stream_error".to_string()),
+                    "message": found.message.clone() });
+                let decision = super::error_policy::decide_with(&budget.policy, provider_id, &wire_model, &class,
+                    status, &body, false, false);
                 let mut error = super::error_policy::classified_error(&class, &body);
                 super::error_policy::attach(&mut error, &decision);
                 ctx.telemetry.finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));

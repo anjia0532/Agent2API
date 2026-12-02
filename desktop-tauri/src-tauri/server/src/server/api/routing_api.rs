@@ -254,6 +254,7 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
         open: &open,
         limiter_blocked: &limiter_blocked,
         cursor: None,
+        lru_first: None,
         provider_cursors: None,
         sticky_account: None,
         sticky_beats_order: settings.priority.sticky_beats_order(),

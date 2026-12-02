@@ -254,10 +254,9 @@ fn select_target_account_sync(
     let may_rotate = tried_ids.is_empty() && pinned.is_none();
     let wants_rotation = may_rotate && settings.strategy != config::RouteStrategy::Order;
     let take_rotation = || match settings.strategy {
-        config::RouteStrategy::Rotate => (
-            Some(service.route.rotate_take(keys.request_model())),
-            None,
-        ),
+        // 负载均衡改用「最近最少访问」（见下面的 `lru_first`），不再推进游标：
+        // 游标在候选顺序稳定时给出的起点是固定的，那正是「总命中第一个」的来源。
+        config::RouteStrategy::Rotate => (None, None),
         // 游标只传「哪几家」用来定键名（`provider_sizes`），各家的**人数不参与
         // 取模** —— 取模发生在 `plan_route` 内部、用的是过滤（禁用 / 冷却 /
         // 并发满 / 无凭证）之后的实际成员数。推进与环绕必须用同一把尺子：
@@ -277,6 +276,23 @@ fn select_target_account_sync(
     } else {
         (None, None)
     };
+    // ── 负载均衡的起点：最近最少访问（只在本请求的第一次选路、且无粘性命中时算）──
+    // `lru_take` 在同一把锁里「挑最久没用的 + 立刻记账」，所以并发请求不会同时
+    // 挑中同一个账号（旧游标靠原子递增提供的正是这层保证）。后续 429 顺延
+    // （`tried_ids` 非空）不重算：同一条请求不该消耗两次「轮到位次」。
+    let mut lru_first: Option<String> = if wants_rotation
+        && snap.sticky_hit.is_none()
+        && settings.strategy == config::RouteStrategy::Rotate
+    {
+        let keys_of: Vec<String> = candidates
+            .iter()
+            .filter(|account| !tried_ids.iter().any(|tried| *tried == crate::server::core::routing_groups::attempt_key(account)))
+            .map(|account| crate::server::core::routing_groups::attempt_key(account))
+            .collect();
+        service.route.lru_take(keys.request_model(), &keys_of)
+    } else {
+        None
+    };
     let mut plan = routing::plan_route(
         &accounts, keys, &counts, tried_ids, now,
         &routing::PlanMeta {
@@ -286,6 +302,7 @@ fn select_target_account_sync(
             open: &snap.open,
             limiter_blocked: &balance_blocked_ids,
             cursor,
+            lru_first: lru_first.as_deref(),
             provider_cursors: provider_cursors.as_ref(),
             sticky_account: snap.sticky_hit.as_deref(),
             sticky_beats_order: settings.priority.sticky_beats_order(),
@@ -307,6 +324,7 @@ fn select_target_account_sync(
                 open: &snap.open,
                 limiter_blocked: &balance_blocked_ids,
                 cursor,
+                lru_first: lru_first.as_deref(),
                 provider_cursors: provider_cursors.as_ref(),
                 sticky_account: snap.sticky_hit.as_deref(),
                 sticky_beats_order: settings.priority.sticky_beats_order(),
@@ -759,6 +777,7 @@ pub(super) fn pick_next_account(
         open: &snap.open,
         limiter_blocked: &balance_blocked_ids,
         cursor: None,
+        lru_first: None,
         provider_cursors: None,
         sticky_account: None,
         sticky_beats_order: settings.priority.sticky_beats_order(),

@@ -108,6 +108,121 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         && haystack.windows(needle.len()).any(|window| window == needle)
 }
 
+/// 预读窗口里看到的一条**流内错误**（`data: {"error": …}`）。
+pub struct InBandError {
+    pub message: String,
+    pub code: Option<String>,
+    pub status: Option<u16>,
+}
+
+/// 在（可能不完整的）SSE 文本里找第一帧**流内错误**。
+///
+/// ── 为什么需要它（2026-12-02）────────────────────────────────
+/// 有些上游把失败包成一次 `HTTP 200` + SSE 错误帧（实测 WPS 灵犀：
+/// `灵犀流内错误：AI服务异常`）。只看状态码这就是一次**假成功**：编排层不换家，
+/// 客户端拿到一句错误、自己重试，而重试（叠加会话粘性）又可能落回同一个账号 ——
+/// 用户看到的就是「一直重试、死活不换模型」。
+///
+/// 终点判据与 [`scan_finish_reason`] 同一批字节、同一切帧口径（见 [`frame_payloads`]），
+/// 这样「找终帧」与「找错误帧」不会对同一段字节给出不同的帧数。
+///
+/// 三种真实形状都认：`{"error":{"message":…}}`（chat 系）、
+/// `{"type":"error","error":{…}}`（Anthropic 系）、`{"error":"一句话"}`。
+/// `message` 取不到时用原始 JSON 文本兜底 —— 宁可给一句难读的原文，
+/// 也不要把「确认是错误」这个事实丢掉。
+pub fn scan_in_band_error(text: &str) -> Option<InBandError> {
+    for data in frame_payloads(text) {
+        let Ok(frame) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        let Some(error) = frame.get("error") else { continue };
+        let (message, code, status) = match error {
+            Value::String(text) => (text.clone(), None, None),
+            Value::Object(map) => {
+                let message = map
+                    .get("message")
+                    .or_else(|| map.get("msg"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| data.to_string());
+                let code = map
+                    .get("code")
+                    .or_else(|| map.get("type"))
+                    .and_then(|value| {
+                        value.as_str().map(str::to_string).or_else(|| value.as_i64().map(|code| code.to_string()))
+                    });
+                let status = map
+                    .get("status")
+                    .or_else(|| map.get("statusCode"))
+                    .or_else(|| map.get("status_code"))
+                    .and_then(Value::as_u64)
+                    .and_then(|status| u16::try_from(status).ok())
+                    .filter(|status| (400..600).contains(status));
+                (message, code, status)
+            }
+            _ => continue,
+        };
+        return Some(InBandError { message, code, status });
+    }
+    None
+}
+
+/// 只预读到「能判定首帧是不是错误」为止的廉价门控。
+///
+/// 与 [`hold_head`] 的区别在**代价**：那条要等到 `finish_reason`（普通答复 =
+/// 整段讲完），只用于声明了拒答判据的家；这条在第一帧成形的 SSE 到来时就放行，
+/// 正常答复的流式体验一个字节都不受影响（首帧本来就要读进来）。代价是只能拦住
+/// 「第一帧就是错误」的形态 —— 而这正是 200 + 流内错误最常见的形态。
+///
+/// 读完仍判定不出来（流结束 / 传输错误 / 超过 `FIRST_FRAME_CAP_BYTES`）时同样放行：
+/// 判错的代价必须是「漏拦一次」，不能是把正常答复判死（同 [`hold_head`] 的口径）。
+pub async fn hold_first_frame(response: super::request::UpstreamBody) -> HeldHead {
+    /// 首帧门控的缓冲上限。给「先来一长串 keepalive / 空增量」的形态留余量，
+    /// 又不能让一次异常长的前言把流式整段吞掉。
+    const FIRST_FRAME_CAP_BYTES: usize = 8 * 1024;
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let inner = response.into_stream();
+    let mut source = stall::idle_guard(
+        inner,
+        Duration::from_millis(config::timeout_settings().stream_idle_ms()),
+    );
+    let mut buffered: Vec<u8> = Vec::new();
+    let mut text = String::new();
+    loop {
+        // 已经攒出**完整**的 SSE 帧就够判了：错误帧命中的放行给上层换家，
+        // 正常的立刻放行（不再多读一片）。
+        if !complete_frames(&text).is_empty() {
+            break;
+        }
+        if buffered.len() >= FIRST_FRAME_CAP_BYTES {
+            break;
+        }
+        match source.next().await {
+            None | Some(Err(_)) => break,
+            Some(Ok(chunk)) => {
+                buffered.extend_from_slice(&chunk);
+                text.push_str(&String::from_utf8_lossy(&chunk));
+            }
+        }
+    }
+    HeldHead { status, headers, buffered, rest: source, finish_reason: None }
+}
+
+/// 文本里已**完整成形**的 `data:` 帧载荷（尾部没结束的那半截不算）。
+///
+/// 与 [`frame_payloads`] 的切帧口径一致，差别只在「只认成对换行结束的块」——
+/// 首帧门控必须等一帧完整落地才能判，否则半截 JSON 会被当成「没有错误」。
+fn complete_frames(text: &str) -> Vec<&str> {
+    let end = text.rfind("\n\n").map(|index| index + 2).unwrap_or(0);
+    if end == 0 {
+        return Vec::new();
+    }
+    frame_payloads(&text[..end]).collect()
+}
+
 impl HeldHead {
     /// 把「预读到的字节 + 剩余流」拼成一条**完整**的下游字节流。
     ///
@@ -231,6 +346,42 @@ pub async fn hold_head(response: super::request::UpstreamBody) -> HeldHead {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 流内错误帧的三种真实形状都要认出来。
+    ///
+    /// 钉的是「HTTP 200 + 流内 error」被当成功下发的缺陷（实测 WPS 灵犀
+    /// 「灵犀流内错误：AI服务异常」）：认不出来就只能把错误当答复发给客户端，
+    /// 编排层也就没有换家的机会。
+    #[test]
+    fn scans_in_band_error_frames() {
+        // chat 系：{"error":{"message":…}}
+        let chat = "data: {\"error\":{\"message\":\"灵犀流内错误：AI服务异常\",\"code\":\"ai_service_error\"}}\n\n";
+        let found = scan_in_band_error(chat).expect("chat 形状应命中");
+        assert_eq!(found.message, "灵犀流内错误：AI服务异常");
+        assert_eq!(found.code.as_deref(), Some("ai_service_error"));
+        // Anthropic 系：先有 type，再是 error 对象；status 也要带出来
+        let anthropic = "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\",\"status\":503}}\n\n";
+        let found = scan_in_band_error(anthropic).expect("anthropic 形状应命中");
+        assert_eq!(found.status, Some(503));
+        // 字符串形状：{"error":"一句话"}
+        assert_eq!(
+            scan_in_band_error("data: {\"error\":\"boom\"}\n\n").map(|found| found.message),
+            Some("boom".to_string())
+        );
+    }
+
+    /// 正常流（含空增量、usage 尾帧、[DONE]）一个都不能误判成错误。
+    #[test]
+    fn normal_frames_are_never_read_as_an_error() {
+        let text = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"completion_tokens\":1}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        assert!(scan_in_band_error(text).is_none());
+        // 尾部没结束的半截帧不算一帧（与 `scan_finish_reason` 同一口径）
+        assert!(scan_in_band_error("data: {\"error\":{\"message\":\"半截").is_none());
+    }
 
     #[test]
     fn scans_the_first_non_empty_finish_reason() {

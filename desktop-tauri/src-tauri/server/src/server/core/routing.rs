@@ -501,7 +501,16 @@ pub struct PlanMeta<'a> {
     pub limiter_blocked: &'a std::collections::HashSet<String>,
     /// 轮转**计数**（`None` = 不轮转 —— 顺序优先策略）。取模由 `base_order` 做，
     /// 用的是过滤后的长度（理由见 `RouteState::rotate_take`）。
+    ///
+    /// 负载均衡（`Rotate`）**不再用**这个字段：那条策略改按「最近最少访问」排
+    /// （见 [`PlanMeta::lru_first`]），因为游标在「候选顺序稳定」时只会把同一个
+    /// 起点重复给出来。字段保留给旧调用点与预演路径，读到也不影响结果。
     pub cursor: Option<usize>,
+    /// 负载均衡（`Rotate`）本轮该排第一的账号 —— 「最近最少访问」的那个，
+    /// 由 `RouteState::lru_take`（原子读+记账）算好传入。
+    ///
+    /// `None` = 没有 LRU 信息（预演 / 候选为空 / 锁中毒），此时按优先级原序排。
+    pub lru_first: Option<&'a str>,
     /// 家内轮询（`Provider`）下**每家各自的**轮转计数（provider id → 计数），
     /// 同样由 `provider_order` 按各家过滤后的成员数取模。
     /// 其余策略不看这个字段；`None` = 不轮转（预演 / 本轮已推进过）
@@ -538,17 +547,28 @@ fn base_order(candidates: &[Value], strategy: RouteStrategy, meta: &PlanMeta<'_>
     match strategy {
         RouteStrategy::Order => sorted,
         RouteStrategy::Rotate => {
-            let len = sorted.len();
-            if len <= 1 {
-                return sorted;
+            // 负载均衡 = 「最近最少访问」优先（2026-12-02）
+            //
+            // ── 为什么不再按游标取模 ──────────────────────────────
+            // 取模能均匀，但当**候选顺序稳定**（同一模型的账号集合不变）时，
+            // 位次每次落在同一个位置序列上，管理端看到的就是「几乎条条命中
+            // 第一个」——尤其是首轮请求没有粘性、又要跟 429 换号叠加的时候。
+            // LRU 把「谁最后被用过」作为唯一依据：用过的账号序号立刻变新，
+            // 下一条请求自然落给别人，不需要客户端配合、也不依赖候选长度。
+            //
+            // 选中的 `lru_first` 由 `RouteState::lru_take` 在锁内读+记账，
+            // 并发请求不会同时挑中同一个「最久没用」的账号。
+            let first = meta.lru_first;
+            let Some(first) = first else { return sorted };
+            if let Some(index) = sorted
+                .iter()
+                .position(|account| super::routing_groups::attempt_key(account) == first)
+                .filter(|index| *index > 0)
+            {
+                let picked = sorted.remove(index);
+                sorted.insert(0, picked);
             }
-            // `cursor` 是单调计数，取模只在这里做一次 —— 用的是**过滤后**的长度
-            // （`sorted` 已排除禁用 / 冷却 / 并发满 / 无凭证），与游标推进时那把
-            // 尺子无关（见 `RouteState::rotate_take`）。
-            let start = meta.cursor.unwrap_or(0) % len;
-            (0..len)
-                .map(|offset| sorted[(start + offset) % len].clone())
-                .collect()
+            sorted
         }
         RouteStrategy::Provider => provider_order(sorted, meta),
     }
@@ -906,6 +926,7 @@ mod tests {
             open: empty_ids,
             limiter_blocked: empty_ids,
             cursor: None,
+            lru_first: None,
             provider_cursors: Some(cursors),
             sticky_account: None,
             sticky_beats_order: true,
@@ -1051,6 +1072,7 @@ mod tests {
             open: &empty_ids,
             limiter_blocked: &empty_ids,
             cursor: None,
+            lru_first: None,
             provider_cursors: None,
             sticky_account: Some("a3"),
             sticky_beats_order: true,
@@ -1088,6 +1110,7 @@ mod tests {
             open: &empty_ids,
             limiter_blocked: &empty_ids,
             cursor: None,
+            lru_first: None,
             provider_cursors: Some(&cursors),
             sticky_account: Some("b1"),
             sticky_beats_order: true,
@@ -1117,6 +1140,7 @@ mod tests {
             open: &empty_ids,
             limiter_blocked: &empty_ids,
             cursor: None,
+            lru_first: None,
             provider_cursors: None,
             sticky_account: Some("a2"),
             sticky_beats_order: true,
@@ -1166,6 +1190,7 @@ mod tests {
             open: &empty_ids,
             limiter_blocked: &empty_ids,
             cursor: None,
+            lru_first: None,
             provider_cursors: Some(&cursors),
             sticky_account: None,
             sticky_beats_order: true,
@@ -1202,6 +1227,7 @@ mod tests {
             open: &empty_ids,
             limiter_blocked: &empty_ids,
             cursor: None,
+            lru_first: None,
             provider_cursors: None,
             sticky_account: None,
             sticky_beats_order: true,
@@ -1239,6 +1265,7 @@ mod tests {
             open: &open,
             limiter_blocked: &limiter_blocked,
             cursor: None,
+            lru_first: None,
             provider_cursors: None,
             sticky_account: None,
             sticky_beats_order: true,
@@ -1272,6 +1299,7 @@ mod tests {
             open: &empty_ids,
             limiter_blocked: &empty_ids,
             cursor: None,
+            lru_first: None,
             provider_cursors: None,
             sticky_account: Some("a2"),
             sticky_beats_order: false,

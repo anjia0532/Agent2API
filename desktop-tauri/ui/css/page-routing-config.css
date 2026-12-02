@@ -25,6 +25,9 @@
 .routing-canvas-edges .routing-canvas-origin { fill: var(--primary); stroke: var(--primary); }
 .routing-canvas-edges .is-running path, .routing-canvas-legend path { fill: none; stroke: var(--primary); stroke-width: 1.7; stroke-dasharray: 5 4; animation: routing-config-flow 1.3s linear infinite; }
 .routing-canvas-edges .is-running circle { fill: var(--primary); stroke: var(--primary); }
+/* 出视野的在途连线：端点是一枚指向滚动方向的实心箭头，虚线更稀，提示「还在别处」。 */
+.routing-canvas-edges .routing-canvas-clip { fill: var(--primary); stroke: var(--primary); stroke-width: 1; }
+.routing-canvas-edges .is-clipped path:not(.routing-canvas-clip) { stroke-dasharray: 3 5; opacity: .75; }
 @keyframes routing-config-flow { to { stroke-dashoffset: -18; } }
 @media (prefers-reduced-motion: reduce) {
   .routing-canvas-edges .is-running path, .routing-canvas-legend path { animation: none; }
